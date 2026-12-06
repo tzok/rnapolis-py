@@ -410,6 +410,75 @@ GCGGAUUUAGCUCAGUUGGGAGAGCGCCAGACUGAAGAUCUGGAGGUCCUGUGUUCGAUCCACAGAAUUCGCACCA
     assert len(mapping.base_pairs) == i * 2
 
 
+def _write_napair_subset(tmp_path, requested):
+    """Write a NAPAIR CSV with selected 1EHZ rows and modified altloc/symmetry fields."""
+    test_dir = Path(__file__).parent
+    source = test_dir / "napair/1ehz/1ehz.csv"
+    with open(source, newline="") as handle:
+        reader = csv.DictReader(handle)
+        fieldnames = reader.fieldnames
+        source_rows = list(reader)
+
+    by_pair = {}
+    for row in source_rows:
+        key = tuple(
+            sorted((int(row["label_seq_id1"]), int(row["label_seq_id2"])))
+        )
+        by_pair.setdefault(key, row)
+
+    rows = []
+    for (first, last), alt1, alt2, symmetry in requested:
+        row = dict(by_pair[(min(first, last), max(first, last))])
+        row["label_alt_id1"] = alt1
+        row["label_alt_id2"] = alt2
+        row["symmetry_operation1"] = symmetry
+        row["symmetry_operation2"] = ""
+        rows.append(row)
+
+    path = tmp_path / "napair-altloc.csv"
+    with open(path, "w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+    return path
+
+
+def test_napair_altloc_first_keeps_one_conformer_and_skips_symmetry(tmp_path):
+    """The default altloc policy keeps the first conformer; symmetry is always skipped."""
+    test_dir = Path(__file__).parent
+    cif_path = test_dir / "napair/1ehz/1ehz.cif"
+    napair_path = _write_napair_subset(
+        tmp_path,
+        [
+            ((1, 72), "A", "A", ""),
+            ((1, 72), "B", "B", ""),
+            ((2, 71), "", "A", ""),
+            ((2, 71), "", "B", ""),
+            ((3, 70), "", "", "2_555"),
+            ((3, 70), "", "", ""),
+        ],
+    )
+
+    structure3d = read_3d_structure(handle_input_file(str(cif_path)), None)
+
+    _, mapping_first = process_external_tool_output(
+        structure3d,
+        [str(napair_path)],
+        ExternalTool.NAPAIR,
+        str(cif_path),
+    )
+    assert len(mapping_first.base_pairs2d) == 3
+
+    _, mapping_skip = process_external_tool_output(
+        structure3d,
+        [str(napair_path)],
+        ExternalTool.NAPAIR,
+        str(cif_path),
+        altloc="skip",
+    )
+    assert len(mapping_skip.base_pairs2d) == 1
+
+
 def test_adapter_dnatco_deprecated_alias():
     """The deprecated 'dnatco' tool name dispatches to the NAPAIR parser."""
     test_dir = Path(__file__).parent
