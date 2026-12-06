@@ -103,7 +103,10 @@ def auto_detect_tool(external_files: List[str]) -> ExternalTool:
 
 
 def parse_external_output(
-    file_paths: List[str], tool: ExternalTool, structure3d: StructureLike
+    file_paths: List[str],
+    tool: ExternalTool,
+    structure3d: StructureLike,
+    altloc: str = "first",
 ) -> BaseInteractions:
     """
     Parse the output from an external tool (FR3D, DSSR, etc.) and convert it to BaseInteractions.
@@ -112,6 +115,7 @@ def parse_external_output(
         file_paths: List of paths to external tool output files
         tool: The external tool that generated the output
         structure3d: The 3D structure parsed from PDB/mmCIF
+        altloc: Alternative-location policy for NAPAIR input (``first`` or ``skip``)
 
     Returns:
         BaseInteractions object containing the interactions found by the external tool
@@ -133,7 +137,7 @@ def parse_external_output(
     elif tool in (ExternalTool.NAPAIR, ExternalTool.DNATCO):
         if tool == ExternalTool.DNATCO:
             logging.warning("'dnatco' is a deprecated alias for 'napair'")
-        return parse_napair_output(file_paths, structure3d)
+        return parse_napair_output(file_paths, structure3d, altloc=altloc)
     else:
         raise ValueError(f"Unsupported external tool: {tool}")
 
@@ -146,6 +150,7 @@ def process_external_tool_output(
     decompose_pseudoknot_free: bool = False,
     complete_sequence: bool = True,
     detect_strand_breaks: bool = True,
+    altloc: str = "first",
 ) -> Tuple[Structure2D, Mapping2D3D]:
     """
     Process external tool output and create a secondary structure representation.
@@ -164,6 +169,8 @@ def process_external_tool_output(
         complete_sequence: If True, represent the full polymer sequence (insert
             unobserved/non-nucleotide positions as unpaired '-' entries).
         detect_strand_breaks: If True, detect connectivity-based strand breaks.
+        altloc: Alternative-location policy for NAPAIR input: ``"first"``
+            (default) keeps one conformer, ``"skip"`` drops every altloc row.
 
     Returns:
         A tuple containing the Structure2D object and the Mapping2D3D object.
@@ -179,7 +186,9 @@ def process_external_tool_output(
         # Process all external files
         file_paths_to_process = external_file_paths
 
-    base_interactions = parse_external_output(file_paths_to_process, tool, structure3d)
+    base_interactions = parse_external_output(
+        file_paths_to_process, tool, structure3d, altloc=altloc
+    )
 
     # Extract secondary structure using the external tool's interactions
     return extract_secondary_structure(
@@ -225,6 +234,16 @@ def main():
         ),
     )
     add_common_output_arguments(parser)
+    parser.add_argument(
+        "--altloc",
+        choices=["first", "skip"],
+        default="first",
+        help=(
+            "alternative-location policy for NAPAIR input: keep the first "
+            "conformer label and drop the others (default), or skip every "
+            "row that mentions an alternative location"
+        ),
+    )
     args = parser.parse_args()
 
     file = handle_input_file(args.input)
@@ -247,6 +266,7 @@ def main():
         args.decompose_pseudoknot_free,
         args.complete_sequence,
         args.detect_strand_breaks,
+        args.altloc,
     )
 
     handle_output_arguments(args, structure2d, mapping, args.input)
