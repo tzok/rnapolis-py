@@ -144,6 +144,8 @@ def process_external_tool_output(
     tool: ExternalTool,
     input_file_path: str,
     decompose_pseudoknot_free: bool = False,
+    complete_sequence: bool = True,
+    detect_strand_breaks: bool = True,
 ) -> Tuple[Structure2D, Mapping2D3D]:
     """
     Process external tool output and create a secondary structure representation.
@@ -159,6 +161,9 @@ def process_external_tool_output(
         decompose_pseudoknot_free: If True, structural elements are decomposed from the
             pseudoknot-free structure while retaining pseudoknot characters in
             dot-bracket strings. Pseudoknotted stems are reported separately.
+        complete_sequence: If True, represent the full polymer sequence (insert
+            unobserved/non-nucleotide positions as unpaired '-' entries).
+        detect_strand_breaks: If True, detect connectivity-based strand breaks.
 
     Returns:
         A tuple containing the Structure2D object and the Mapping2D3D object.
@@ -178,7 +183,11 @@ def process_external_tool_output(
 
     # Extract secondary structure using the external tool's interactions
     return extract_secondary_structure(
-        structure3d, base_interactions, False, decompose_pseudoknot_free
+        structure3d,
+        base_interactions,
+        complete_sequence=complete_sequence,
+        detect_strand_breaks=detect_strand_breaks,
+        decompose_pseudoknot_free=decompose_pseudoknot_free,
     )
 
 
@@ -194,6 +203,26 @@ def main():
         "--tool",
         choices=[t.value for t in ExternalTool],
         help="External tool that generated the output file (auto-detected if not specified)",
+    )
+    parser.add_argument(
+        "--complete-sequence",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "represent the full polymer sequence in the BPSEQ: unobserved "
+            "residues and modelled non-nucleotide positions are inserted as "
+            "unpaired entries and rendered as '-' in dot-bracket notation "
+            "(default: enabled)"
+        ),
+    )
+    parser.add_argument(
+        "--detect-strand-breaks",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "detect strand breaks from missing O3'-P covalent links between "
+            "adjacent modelled residues (default: enabled)"
+        ),
     )
     add_common_output_arguments(parser)
     args = parser.parse_args()
@@ -216,6 +245,8 @@ def main():
         tool,
         args.input,
         args.decompose_pseudoknot_free,
+        args.complete_sequence,
+        args.detect_strand_breaks,
     )
 
     handle_output_arguments(args, structure2d, mapping, args.input)

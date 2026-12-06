@@ -66,16 +66,18 @@ def test_structure_index_gzip_matches_plain_cif():
     assert _residue_signature(compressed) == _residue_signature(plain)
 
 
-def test_structure_index_rejects_gap_aware_mapping():
+def test_structure_index_supports_complete_sequence():
     path = TEST_DIR / "1A4D_1_A-B.cif"
+    full = read_3d_structure(handle_input_file(str(path)), None)
     index = read_structure_index(handle_input_file(str(path)), None)
 
-    with pytest.raises(TypeError, match="gap-aware"):
-        extract_secondary_structure(
-            index,
-            BaseInteractions([], [], [], [], []),
-            find_gaps=True,
-        )
+    empty = BaseInteractions([], [], [], [], [])
+    _, full_mapping = extract_secondary_structure(full, empty)
+    _, index_mapping = extract_secondary_structure(index, empty)
+
+    assert index_mapping.bpseq == full_mapping.bpseq
+    assert index_mapping.dot_bracket == full_mapping.dot_bracket
+    assert index_mapping.bpseq_status == full_mapping.bpseq_status
 
 
 @pytest.mark.parametrize(

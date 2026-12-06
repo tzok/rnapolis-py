@@ -5,7 +5,7 @@ import re
 import string
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from functools import cache, cached_property, total_ordering
 from typing import TYPE_CHECKING, Dict, FrozenSet, Iterator, List, Optional, Tuple
@@ -498,11 +498,18 @@ class OtherInteraction(Interaction):
 
 @dataclass
 class Entry(Sequence):
-    """Single BPSEQ entry (index, base, pairing partner)."""
+    """Single BPSEQ entry (index, base, pairing partner).
+
+    ``observed`` is ``False`` for positions that belong to the polymer
+    sequence but have no modelled nucleotide (unobserved residues,
+    non-nucleotide linkers, or unknown gaps).  Such positions are unpaired
+    and are rendered as ``-`` in dot-bracket notation.
+    """
 
     index_: int
     sequence: str
     pair: int
+    observed: bool = True
 
     def __getitem__(self, item):
         """Support tuple-like access to (index, sequence, pair)."""
@@ -571,14 +578,20 @@ class Strand:
 
 @dataclass
 class SingleStrand:
-    """Single-stranded region (5', 3' or internal)."""
+    """Single-stranded region (5', 3' or internal).
+
+    ``contains_unobserved`` is True when any position in the strand is a
+    non-modelled polymer position (rendered as ``-`` in dot-bracket).
+    """
 
     strand: Strand
     is5p: bool
     is3p: bool
+    contains_unobserved: bool = False
 
     def __post_init__(self):
-        """Cache a human-readable description string."""
+        """Derive the unobserved flag and cache a human-readable description."""
+        self.contains_unobserved = "-" in self.strand.structure
         self.description = str(self)
 
     def __str__(self):
@@ -592,10 +605,16 @@ class SingleStrand:
 
 @dataclass
 class Stem:
-    """Paired stem defined by two complementary strands."""
+    """Paired stem defined by two complementary strands.
+
+    ``contains_unobserved`` is True when either strand covers a non-modelled
+    polymer position.  Stems built by :meth:`BpSeq.compute_elements` are
+    always contiguous modelled nucleotides, so this is normally False.
+    """
 
     strand5p: Strand
     strand3p: Strand
+    contains_unobserved: bool = False
 
     @staticmethod
     def from_bpseq_entries(
@@ -620,7 +639,10 @@ class Stem:
         )
 
     def __post_init__(self):
-        """Cache a human-readable description string."""
+        """Derive the unobserved flag and cache a human-readable description."""
+        self.contains_unobserved = (
+            "-" in self.strand5p.structure or "-" in self.strand3p.structure
+        )
         self.description = str(self)
 
     def __str__(self):
@@ -635,12 +657,18 @@ class Stem:
 
 @dataclass
 class Hairpin:
-    """Hairpin loop represented by a single strand."""
+    """Hairpin loop represented by a single strand.
+
+    ``contains_unobserved`` is True when the hairpin loop contains
+    non-modelled polymer positions (rendered as ``-``).
+    """
 
     strand: Strand
+    contains_unobserved: bool = False
 
     def __post_init__(self):
-        """Cache a human-readable description string."""
+        """Derive the unobserved flag and cache a human-readable description."""
+        self.contains_unobserved = "-" in self.strand.structure
         self.description = str(self)
 
     def __str__(self):
@@ -650,12 +678,18 @@ class Hairpin:
 
 @dataclass
 class Loop:
-    """Multi-strand loop consisting of several contiguous strands."""
+    """Multi-strand loop consisting of several contiguous strands.
+
+    ``contains_unobserved`` is True when any constituent strand contains
+    non-modelled polymer positions (rendered as ``-``).
+    """
 
     strands: List[Strand]
+    contains_unobserved: bool = False
 
     def __post_init__(self):
-        """Cache a human-readable description string."""
+        """Derive the unobserved flag and cache a human-readable description."""
+        self.contains_unobserved = any("-" in strand.structure for strand in self.strands)
         self.description = str(self)
 
     def __str__(self):
@@ -741,7 +775,12 @@ class BpSeq:
             BPSEQ representation derived from dot-bracket.
         """
         entries = [
-            Entry(i + 1, dot_bracket.sequence[i], 0)
+            Entry(
+                i + 1,
+                dot_bracket.sequence[i],
+                0,
+                observed=(dot_bracket.structure[i] != "-"),
+            )
             for i in range(len(dot_bracket.sequence))
         ]
         for i, j in dot_bracket.pairs:
@@ -749,7 +788,13 @@ class BpSeq:
             entries[j].pair = i + 1
         if strand_breaks is None and isinstance(dot_bracket, MultiStrandDotBracket):
             strand_breaks = [strand.last for strand in dot_bracket.strands[:-1]]
-        return BpSeq(entries, strand_breaks)
+        result = BpSeq(entries, strand_breaks)
+        # Keep the original bracket characters so that without_pseudoknots()
+        # can remove the stems that were pseudoknotted in the source notation.
+        # (The derived BpSeq.dot_bracket re-assigns bracket orders and may
+        # promote a pseudoknot stem to '(' - losing that information.)
+        result._original_structure = dot_bracket.structure
+        return result
 
     def __post_init__(self):
         """Build internal mapping from indices to their pairing partners."""
@@ -889,7 +934,8 @@ class BpSeq:
         dotbracket_str = (
             dotbracket_override
             if dotbracket_override is not None
-            else self.dot_bracket.structure
+            else getattr(self, "_original_structure", None)
+            or self.dot_bracket.structure
         )
 
         stems, single_strands, hairpins, loops = [], [], [], []
@@ -944,23 +990,27 @@ class BpSeq:
                             Strand.from_bpseq_entries(segment, dotbracket_str)
                         )
                 elif left_stop:
-                    # stem-closed 3' terminus of a strand
-                    single_strands.append(
-                        SingleStrand(
-                            Strand.from_bpseq_entries(segment, dotbracket_str),
-                            False,
-                            True,
+                    # stem-closed 3' terminus of a strand; an all-paired piece
+                    # is just the stem boundary, not a single strand
+                    if any(entry.pair == 0 for entry in segment):
+                        single_strands.append(
+                            SingleStrand(
+                                Strand.from_bpseq_entries(segment, dotbracket_str),
+                                False,
+                                True,
+                            )
                         )
-                    )
                 elif right_stop:
-                    # stem-closed 5' start of a strand
-                    single_strands.append(
-                        SingleStrand(
-                            Strand.from_bpseq_entries(segment, dotbracket_str),
-                            True,
-                            False,
+                    # stem-closed 5' start of a strand; an all-paired piece
+                    # is just the stem boundary, not a single strand
+                    if any(entry.pair == 0 for entry in segment):
+                        single_strands.append(
+                            SingleStrand(
+                                Strand.from_bpseq_entries(segment, dotbracket_str),
+                                True,
+                                False,
+                            )
                         )
-                    )
                 # else: segment bounded by strand breaks without stem
                 # adjacency produces no element
 
@@ -1021,7 +1071,10 @@ class BpSeq:
                 used.update(loop)
 
         for loop_candidate in loop_candidates:
-            if loop_candidate not in used:
+            if loop_candidate not in used and any(
+                entry.pair == 0
+                for entry in self.entries[loop_candidate.first - 1 : loop_candidate.last]
+            ):
                 single_strands.append(SingleStrand(loop_candidate, False, False))
 
         return stems, single_strands, hairpins, loops
@@ -1222,9 +1275,9 @@ class BpSeq:
         Returns:
             Dot-bracket representation built from the given stem regions and orders.
         """
-        # build dot-bracket
+        # build dot-bracket; positions without a modelled nucleotide are '-'
         sequence = self.sequence
-        structure = ["." for _ in range(len(sequence))]
+        structure = ["." if entry.observed else "-" for entry in self.entries]
         brackets = ["()", "[]", "{}", "<>"] + [
             "".join(p) for p in zip(string.ascii_uppercase, string.ascii_lowercase)
         ]
@@ -1364,8 +1417,14 @@ class BpSeq:
             New BPSEQ object with all pseudoknots removed. Strand breaks
             are preserved.
         """
+        original = getattr(self, "_original_structure", None)
+        if original is not None and len(original) == len(self.entries):
+            structure = re.sub(r"[\[\]\{\}\<\>A-Za-z]", ".", original)
+            dot_bracket = DotBracket(self.sequence, structure)
+        else:
+            dot_bracket = self.dot_bracket.without_pseudoknots()
         return BpSeq.from_dotbracket(
-            self.dot_bracket.without_pseudoknots(),
+            dot_bracket,
             strand_breaks=self.strand_breaks,
         )
 
@@ -1520,7 +1579,7 @@ class MultiStrandDotBracket(DotBracket):
         first = 1
 
         for match in re.finditer(
-            r"((>.*?\n)?([ACGTURYSWKMBDHVNacgturyswkmbdhvn.-]+)\n([.()\[\]{}<>A-Za-z]+))",
+            r"((>.*?\n)?([ACGTURYSWKMBDHVNacgturyswkmbdhvnXx?.-]+)\n([.()\[\]{}<>A-Za-z-]+))",
             input,
         ):
             sequence = match.group(3)
@@ -1692,3 +1751,7 @@ class Structure2D:
     hairpins: List[Hairpin]
     loops: List[Loop]
     pseudoknot_stems: List[Stem]
+    #: BPSEQ index -> provenance of the entry.  One of ``modelled``,
+    #: ``unobserved``, ``non_nucleotide`` or ``unknown``.  Entries that are
+    #: not ``modelled`` are rendered as ``-`` in dot-bracket notation.
+    bpseq_status: Dict[int, str] = field(default_factory=dict)
