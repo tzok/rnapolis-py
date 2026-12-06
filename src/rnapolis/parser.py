@@ -36,15 +36,23 @@ def read_3d_structure(
     atoms, modified, sequence_by_entity, is_nucleic_acid_by_entity = (
         parse_cif(cif_or_pdb) if is_cif(cif_or_pdb) else parse_pdb(cif_or_pdb)
     )
+    is_cif_input = is_cif(cif_or_pdb)
     missing_residues = (
         parse_missing_residues_cif(cif_or_pdb)
-        if is_cif(cif_or_pdb)
+        if is_cif_input
         else parse_missing_residues_pdb(cif_or_pdb)
+    )
+    entity_poly_seq = (
+        parse_entity_poly_seq_cif(cif_or_pdb) if is_cif_input else {}
     )
     if not atoms:
         logger.warning("No atoms parsed from file, returning empty Structure3D.")
         return Structure3D(
-            [], missing_residues=missing_residues, sequence_by_entity=sequence_by_entity
+            [],
+            missing_residues=missing_residues,
+            sequence_by_entity=sequence_by_entity,
+            entity_poly_seq=entity_poly_seq,
+            is_nucleic_acid_by_entity=is_nucleic_acid_by_entity,
         )
     available_models = {atom.model: None for atom in atoms}
     atoms_by_model = {
@@ -55,7 +63,7 @@ def read_3d_structure(
         atoms = atoms_by_model[model]
     else:
         atoms = atoms_by_model[list(available_models.keys())[0]]
-    return group_atoms(
+    structure = group_atoms(
         atoms,
         modified,
         sequence_by_entity,
@@ -63,6 +71,8 @@ def read_3d_structure(
         nucleic_acid_only,
         missing_residues,
     )
+    structure.entity_poly_seq = entity_poly_seq
+    return structure
 
 
 def is_cif(cif_or_pdb: IO[str]) -> bool:
@@ -333,6 +343,66 @@ def _read_mmcif_data(cif: IO[str]):
         os.remove(temp_path)
 
 
+def parse_missing_residues_cif_block(block) -> List[MissingResidue]:
+    """Parse unobserved/zero-occupancy residues from an mmCIF data block."""
+    missing: List[MissingResidue] = []
+    category = block.getObj("pdbx_unobs_or_zero_occ_residues")
+    if category:
+        for row in category.getRowList():
+            row_dict = dict(zip(category.getAttributeList(), row))
+            label_chain = _mmcif_value(row_dict.get("label_asym_id", None))
+            label_number = try_parse_int(
+                _mmcif_value(row_dict.get("label_seq_id", None))
+            )
+            label_name = _mmcif_value(row_dict.get("label_comp_id", None))
+            auth_chain = _mmcif_value(row_dict.get("auth_asym_id", None))
+            auth_number = try_parse_int(
+                _mmcif_value(row_dict.get("auth_seq_id", None))
+            )
+            auth_name = _mmcif_value(row_dict.get("auth_comp_id", None))
+            icode = _mmcif_value(row_dict.get("PDB_ins_code", None)) or _mmcif_value(
+                row_dict.get("pdbx_PDB_ins_code", None)
+            )
+            name = auth_name or label_name or ""
+            label = (
+                ResidueLabel(label_chain, label_number, label_name or "")
+                if label_chain is not None and label_number is not None
+                else None
+            )
+            auth = (
+                ResidueAuth(auth_chain, auth_number, icode, auth_name or "")
+                if auth_chain is not None and auth_number is not None
+                else None
+            )
+            missing.append(MissingResidue(label, auth, name))
+    return missing
+
+
+def parse_entity_poly_seq_cif_block(block) -> Dict[str, List[Tuple[int, str]]]:
+    """Parse the ordered polymer blueprint from an mmCIF data block."""
+    result: Dict[str, List[Tuple[int, str]]] = {}
+    category = block.getObj("entity_poly_seq")
+    if category:
+        for row in category.getRowList():
+            row_dict = dict(zip(category.getAttributeList(), row))
+            entity_id = _mmcif_value(row_dict.get("entity_id", None))
+            number = try_parse_int(_mmcif_value(row_dict.get("num", None)))
+            mon_id = _mmcif_value(row_dict.get("mon_id", None))
+            if entity_id is not None and number is not None and mon_id is not None:
+                result.setdefault(entity_id, []).append((number, mon_id))
+    for rows in result.values():
+        rows.sort(key=lambda row: row[0])
+    return result
+
+
+def parse_entity_poly_seq_cif(cif: IO[str]) -> Dict[str, List[Tuple[int, str]]]:
+    """Parse ``_entity_poly_seq`` from an mmCIF file."""
+    data = _read_mmcif_data(cif)
+    if not data:
+        return {}
+    return parse_entity_poly_seq_cif_block(data[0])
+
+
 def parse_missing_residues_cif(cif: IO[str]) -> List[MissingResidue]:
     """Parse unobserved or zero-occupancy residues from an mmCIF file.
 
@@ -340,38 +410,9 @@ def parse_missing_residues_cif(cif: IO[str]) -> List[MissingResidue]:
     polymer residues that are part of the sequence but have no coordinates.
     """
     data = _read_mmcif_data(cif)
-    missing: List[MissingResidue] = []
-
-    if data:
-        category = data[0].getObj("pdbx_unobs_or_zero_occ_residues")
-        if category:
-            for row in category.getRowList():
-                row_dict = dict(zip(category.getAttributeList(), row))
-                label_chain = _mmcif_value(row_dict.get("label_asym_id", None))
-                label_number = try_parse_int(
-                    _mmcif_value(row_dict.get("label_seq_id", None))
-                )
-                label_name = _mmcif_value(row_dict.get("label_comp_id", None))
-                auth_chain = _mmcif_value(row_dict.get("auth_asym_id", None))
-                auth_number = try_parse_int(
-                    _mmcif_value(row_dict.get("auth_seq_id", None))
-                )
-                auth_name = _mmcif_value(row_dict.get("auth_comp_id", None))
-                icode = _mmcif_value(row_dict.get("pdbx_PDB_ins_code", None))
-                name = auth_name or label_name or ""
-                label = (
-                    ResidueLabel(label_chain, label_number, label_name or "")
-                    if label_chain is not None and label_number is not None
-                    else None
-                )
-                auth = (
-                    ResidueAuth(auth_chain, auth_number, icode, auth_name or "")
-                    if auth_chain is not None and auth_number is not None
-                    else None
-                )
-                missing.append(MissingResidue(label, auth, name))
-
-    return missing
+    if not data:
+        return []
+    return parse_missing_residues_cif_block(data[0])
 
 
 def parse_missing_residues_pdb(pdb: IO[str]) -> List[MissingResidue]:
@@ -508,7 +549,11 @@ def group_atoms(
             structure for downstream consumers.
     """
     if not atoms:
-        return Structure3D([], missing_residues=missing_residues or [])
+        return Structure3D(
+            [],
+            missing_residues=missing_residues or [],
+            is_nucleic_acid_by_entity=is_nucleic_acid_by_entity,
+        )
 
     key_previous = (atoms[0].label, atoms[0].auth, atoms[0].model)
     residue_atoms = [atoms[0]]
@@ -569,6 +614,7 @@ def group_atoms(
         residues,
         missing_residues=missing_residues or [],
         sequence_by_entity=sequence_by_entity,
+        is_nucleic_acid_by_entity=is_nucleic_acid_by_entity,
     )
 
 

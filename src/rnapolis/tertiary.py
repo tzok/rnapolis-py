@@ -26,7 +26,7 @@ from rnapolis.common import (
     Structure2D,
     classify_molecule,
 )
-from rnapolis.contracts import GapAwareStructureLike, ResidueLike, StructureLike
+from rnapolis.contracts import ResidueLike, StructureLike
 
 BASE_ATOMS = {
     "A": ["N1", "C2", "N3", "C4", "C5", "C6", "N6", "N7", "C8", "N9"],
@@ -152,6 +152,7 @@ class Residue3D(Residue):
     atoms: Tuple[Atom, ...]
     standard_residue_name: str = ""
     nucleotide_hint: Optional[bool] = field(default=None, compare=False)
+    entity_id_hint: Optional[str] = field(default=None, compare=False)
 
     def __post_init__(self):
         """Default standard_residue_name to self.name when not provided."""
@@ -160,7 +161,9 @@ class Residue3D(Residue):
 
     @property
     def entity_id(self) -> Optional[str]:
-        """Return the entity identifier of the first atom, if available."""
+        """Return the entity identifier, if available."""
+        if self.entity_id_hint is not None:
+            return self.entity_id_hint
         return self.atoms[0].entity_id if self.atoms else None
 
     # Dict representing expected name of atom involved in glycosidic bond
@@ -550,90 +553,379 @@ class Stacking3D(Stacking):
         )
 
 
-def _residue_entries_with_missing(
-    nucleotides: List[ResidueLike],
-    missing_residues: List[MissingResidue],
-    sequence_by_entity: Dict[str, str],
-    find_gaps: bool = False,
-) -> List[Tuple[Optional[str], str, Optional[ResidueLike]]]:
-    """Merge modelled nucleotides with header-reported missing residues.
+BPSEQ_STATUS_MODELLED = "modelled"
+BPSEQ_STATUS_UNOBSERVED = "unobserved"
+BPSEQ_STATUS_NON_NUCLEOTIDE = "non_nucleotide"
+BPSEQ_STATUS_UNKNOWN = "unknown"
 
-    Returns (chain, one-letter code, residue or None) entries ordered per
-    chain by residue number. Chains without modelled nucleotides are ignored.
-    When ``find_gaps`` is False the modelled nucleotides are returned
-    unchanged. Otherwise, when ``missing_residues`` is empty, geometric gap
-    detection inserts '?' placeholders between non-connected residues; when
-    header data is present, missing residues are interleaved with their
-    real one-letter codes (from the entity sequence, indexed by the label
-    residue number, or from the reported component identifier as fallback).
+# Cap on auth-numbering gap placeholders for inputs without an authoritative
+# entity sequence (PDB or malformed mmCIF).  Larger jumps are almost always
+# numbering discontinuities rather than runs of unmodelled residues.
+_MAX_AUTH_GAP_PLACEHOLDERS = 100
+
+
+@dataclass(frozen=True)
+class SequencePosition:
+    """One position of a chain's polymer sequence.
+
+    ``status`` is one of ``modelled``, ``unobserved``, ``non_nucleotide``
+    or ``unknown``.  Only ``modelled`` positions carry a residue with
+    coordinates; the other three are unpaired and rendered as ``-``.
     """
-    if not find_gaps:
+
+    chain: Optional[str]
+    letter: str
+    status: str
+    label: Optional[ResidueLabel] = field(default=None, compare=False)
+    auth: Optional[ResidueAuth] = field(default=None, compare=False)
+    residue: Optional[ResidueLike] = field(default=None, compare=False)
+
+    @property
+    def modelled(self) -> bool:
+        """Return True when this position has a modelled nucleotide."""
+        return self.status == BPSEQ_STATUS_MODELLED
+
+
+def _normalise_icode(icode: Optional[str]) -> Optional[str]:
+    """Return a canonical insertion code (``None`` for blank values)."""
+    if icode is None or icode in ("", " ", ".", "?"):
+        return None
+    return icode
+
+
+def _component_letter(name: Optional[str]) -> str:
+    """Best-effort one-letter code for a component identifier."""
+    upper = (name or "").upper()
+    if len(upper) == 1 and upper in "ACGUTN":
+        return upper
+    if len(upper) == 2 and upper[0] == "D" and upper[1] in "ACGUT":
+        return upper[1]
+    return "X"
+
+
+def _missing_letter(
+    missing: MissingResidue,
+    sequence: Optional[str],
+    label_number: Optional[int] = None,
+) -> str:
+    """Return the sequence letter for a header-reported missing residue."""
+    if label_number is None and missing.label is not None:
+        label_number = missing.label.number
+    if sequence is not None and label_number and 1 <= label_number <= len(sequence):
+        return sequence[label_number - 1]
+    letter = missing.one_letter_name
+    return letter if letter and letter not in ("n", "N") else "X"
+
+
+def _positions_from_entity_sequence(
+    chain: Optional[str],
+    chain_residues: List[ResidueLike],
+    chain_missing: List[MissingResidue],
+    poly: List[Tuple[int, str]],
+    sequence: Optional[str],
+) -> List[SequencePosition]:
+    """Build positions from an authoritative ``_entity_poly_seq`` blueprint."""
+    modelled_by_label: Dict[int, ResidueLike] = {}
+    for residue in chain_residues:
+        if residue.label is not None:
+            modelled_by_label[residue.label.number] = residue
+
+    missing_by_label: Dict[int, MissingResidue] = {}
+    for entry in chain_missing:
+        if entry.label is not None:
+            missing_by_label[entry.label.number] = entry
+
+    positions: List[SequencePosition] = []
+    used: Set[int] = set()
+    label_chain = next(
+        (residue.label.chain for residue in chain_residues if residue.label is not None),
+        chain,
+    )
+
+    for k, (label_number, mon_id) in enumerate(poly):
+        letter = (
+            sequence[k]
+            if sequence is not None and k < len(sequence)
+            else _component_letter(mon_id)
+        )
+        residue = modelled_by_label.get(label_number)
+        if residue is not None:
+            used.add(id(residue))
+            if residue.is_nucleotide:
+                positions.append(
+                    SequencePosition(
+                        chain,
+                        residue.one_letter_name,
+                        BPSEQ_STATUS_MODELLED,
+                        residue.label,
+                        residue.auth,
+                        residue,
+                    )
+                )
+            else:
+                # Modelled polymer residue that is not a nucleotide (linker,
+                # phosphate-only fragment, unknown modification): keep the
+                # sequence position, but not as a nucleotide.
+                positions.append(
+                    SequencePosition(
+                        chain,
+                        letter,
+                        BPSEQ_STATUS_NON_NUCLEOTIDE,
+                        residue.label,
+                        residue.auth,
+                    )
+                )
+            continue
+
+        missing = missing_by_label.get(label_number)
+        if missing is not None:
+            positions.append(
+                SequencePosition(
+                    chain,
+                    _missing_letter(missing, sequence, label_number),
+                    BPSEQ_STATUS_UNOBSERVED,
+                    missing.label,
+                    missing.auth,
+                )
+            )
+            continue
+
+        # Present in the polymer sequence but neither modelled nor reported
+        # as missing: an unknown gap covered by the entity sequence.
+        positions.append(
+            SequencePosition(
+                chain,
+                letter,
+                BPSEQ_STATUS_UNKNOWN,
+                label=ResidueLabel(label_chain, label_number, mon_id),
+            )
+        )
+
+    # Modelled nucleotides outside the entity sequence (e.g. ligands) keep
+    # their previous behaviour: append them in file order.
+    for residue in chain_residues:
+        if residue.is_nucleotide and id(residue) not in used:
+            positions.append(
+                SequencePosition(
+                    chain,
+                    residue.one_letter_name,
+                    BPSEQ_STATUS_MODELLED,
+                    residue.label,
+                    residue.auth,
+                    residue,
+                )
+            )
+
+    return positions
+
+
+def _auth_sort_key(residue: ResidueLike) -> Tuple[int, str]:
+    number = residue.number if residue.number is not None else -10**9
+    return number, _normalise_icode(residue.icode) or ""
+
+
+def _positions_from_residues(
+    chain: Optional[str],
+    chain_residues: List[ResidueLike],
+    chain_missing: List[MissingResidue],
+    sequence: Optional[str],
+    include_missing: bool = True,
+) -> List[SequencePosition]:
+    """Build positions for inputs without an authoritative entity sequence.
+
+    Used for PDB files and for mmCIF files that lack ``_entity_poly_seq``.
+    Modelled residues and REMARK 465/unobserved residues are merged by auth
+    numbering; integer numbering gaps without a header record become '?'
+    placeholders (a single one for very large jumps).  For non-nucleic chains
+    (e.g. a protein with a bound nucleotide ligand) only modelled nucleotides
+    are returned and no missing protein residues are inserted.
+    """
+    modelled = sorted(
+        (residue for residue in chain_residues if residue.is_nucleotide),
+        key=_auth_sort_key,
+    )
+    if not include_missing:
         return [
-            (residue.chain, residue.one_letter_name, residue) for residue in nucleotides
+            SequencePosition(
+                chain,
+                residue.one_letter_name,
+                BPSEQ_STATUS_MODELLED,
+                residue.label,
+                residue.auth,
+                residue,
+            )
+            for residue in modelled
         ]
 
-    if not missing_residues:
-        entries: List[Tuple[Optional[str], str, Optional[ResidueLike]]] = []
-        for position, residue in enumerate(nucleotides):
-            if (
-                position > 0
-                and residue.chain == nucleotides[position - 1].chain
-                and not nucleotides[position - 1].is_connected(residue)
-            ):
-                previous_number = nucleotides[position - 1].number
-                modelled_numbers = {
-                    other.number
-                    for other in nucleotides
-                    if other.chain == residue.chain
-                }
-                for number in range(
-                    min(previous_number, residue.number) + 1,
-                    max(previous_number, residue.number),
-                ):
-                    if number not in modelled_numbers:
-                        entries.append((residue.chain, "?", None))
-            entries.append((residue.chain, residue.one_letter_name, residue))
-        return entries
+    modelled_keys = {
+        (residue.number, _normalise_icode(residue.icode))
+        for residue in modelled
+    }
 
-    modelled_by_chain: Dict[Optional[str], Dict[int, ResidueLike]] = {}
+    missing_items = []
+    for entry in chain_missing:
+        if entry.number is None:
+            continue
+        icode = _normalise_icode(entry.auth.icode) if entry.auth else None
+        if (entry.number, icode) in modelled_keys:
+            continue
+        missing_items.append((entry.number, icode or "", entry))
+
+    merged: List[Tuple[Tuple[int, str], str, object]] = [
+        ((residue.number or 0, _normalise_icode(residue.icode) or ""), "modelled", residue)
+        for residue in modelled
+    ]
+    merged += [((number, icode), "missing", entry) for number, icode, entry in missing_items]
+    merged.sort(key=lambda item: item[0])
+
+    positions: List[SequencePosition] = []
+    previous_number: Optional[int] = None
+    previous_icode: Optional[str] = None
+    previous_obj: Optional[object] = None
+    previous_kind: Optional[str] = None
+
+    for (number, icode), kind, obj in merged:
+        if (
+            previous_number is not None
+            and previous_icode is None
+            and icode == ""
+            and number > previous_number + 1
+        ):
+            skip_gap = False
+            if previous_kind == "modelled" and kind == "modelled":
+                previous_residue = previous_obj
+                current_residue = obj
+                if (
+                    getattr(previous_residue, "atoms", ())
+                    and getattr(current_residue, "atoms", ())
+                    and getattr(previous_residue, "is_connected", None) is not None
+                ):
+                    # Consecutive residues can be covalently linked even when
+                    # their author numbering jumps (e.g. 1HMH: U70-G80).
+                    skip_gap = previous_residue.is_connected(current_residue)  # type: ignore[union-attr]
+            if not skip_gap:
+                gap = number - previous_number - 1
+                if gap <= _MAX_AUTH_GAP_PLACEHOLDERS:
+                    numbers = range(previous_number + 1, number)
+                else:
+                    numbers = range(previous_number + 1, previous_number + 2)
+                for gap_number in numbers:
+                    positions.append(
+                        SequencePosition(
+                            chain,
+                            "?",
+                            BPSEQ_STATUS_UNKNOWN,
+                            auth=ResidueAuth(chain, gap_number, None, "?"),
+                        )
+                    )
+
+        if kind == "modelled":
+            residue = obj  # type: ignore[assignment]
+            positions.append(
+                SequencePosition(
+                    chain,
+                    residue.one_letter_name,
+                    BPSEQ_STATUS_MODELLED,
+                    residue.label,
+                    residue.auth,
+                    residue,
+                )
+            )
+        else:
+            entry = obj  # type: ignore[assignment]
+            label_number = entry.label.number if entry.label else None
+            positions.append(
+                SequencePosition(
+                    chain,
+                    _missing_letter(entry, sequence, label_number),
+                    BPSEQ_STATUS_UNOBSERVED,
+                    entry.label,
+                    entry.auth,
+                )
+            )
+
+        previous_number = number
+        previous_icode = icode or None
+        previous_obj = obj
+        previous_kind = kind
+
+    return positions
+
+
+def _sequence_positions(structure: StructureLike) -> List[SequencePosition]:
+    """Return the full polymer sequence blueprint for a structure.
+
+    Chains are ordered by the first appearance of a modelled nucleotide.
+    Positions are ordered by the entity sequence for mmCIF (authoritative
+    ``_entity_poly_seq``) or by auth numbering for PDB/fallback inputs.
+    Chains without any modelled nucleotide are ignored.
+    """
+    residues = list(structure.residues)
+    nucleotides = [residue for residue in residues if residue.is_nucleotide]
+    if not nucleotides:
+        return []
+
+    missing = list(getattr(structure, "missing_residues", []) or [])
+    sequence_by_entity = dict(getattr(structure, "sequence_by_entity", {}) or {})
+    poly_by_entity = dict(getattr(structure, "entity_poly_seq", {}) or {})
+    nucleic_by_entity = dict(
+        getattr(structure, "is_nucleic_acid_by_entity", {}) or {}
+    )
+
     chain_order: List[Optional[str]] = []
-    entity_by_chain: Dict[Optional[str], Optional[str]] = {}
     for residue in nucleotides:
-        modelled_by_chain.setdefault(residue.chain, {})[residue.number] = residue
         if residue.chain not in chain_order:
             chain_order.append(residue.chain)
+
+    residues_by_chain: Dict[Optional[str], List[ResidueLike]] = defaultdict(list)
+    entity_by_chain: Dict[Optional[str], Optional[str]] = {}
+    for residue in residues:
+        residues_by_chain[residue.chain].append(residue)
+        if residue.chain not in entity_by_chain and residue.entity_id is not None:
             entity_by_chain[residue.chain] = residue.entity_id
 
-    missing_by_chain: Dict[Optional[str], Dict[int, MissingResidue]] = {}
-    for missing in missing_residues:
-        if missing.chain not in modelled_by_chain or missing.number is None:
-            continue
-        missing_by_chain.setdefault(missing.chain, {})[missing.number] = missing
+    missing_by_chain: Dict[Optional[str], List[MissingResidue]] = defaultdict(list)
+    for entry in missing:
+        missing_by_chain[entry.chain].append(entry)
 
-    entries: List[Tuple[Optional[str], str, Optional[ResidueLike]]] = []
+    positions: List[SequencePosition] = []
     for chain in chain_order:
-        modelled = modelled_by_chain[chain]
-        missing = missing_by_chain.get(chain, {})
+        chain_residues = residues_by_chain.get(chain, [])
+        chain_missing = missing_by_chain.get(chain, [])
         entity_id = entity_by_chain.get(chain)
-        sequence = sequence_by_entity.get(entity_id) if entity_id else None
-        for number in sorted(set(modelled) | set(missing)):
-            residue = modelled.get(number)
-            if residue is not None:
-                entries.append((chain, residue.one_letter_name, residue))
-                continue
-            missing_residue = missing[number]
-            letter = missing_residue.one_letter_name
-            label_number = (
-                missing_residue.label.number if missing_residue.label else None
+        poly = poly_by_entity.get(entity_id) if entity_id is not None else None
+        sequence = sequence_by_entity.get(entity_id) if entity_id is not None else None
+
+        nucleotide_count = sum(
+            1 for residue in chain_residues if residue.is_nucleotide
+        )
+        non_nucleotide_count = len(chain_residues) - nucleotide_count
+
+        is_nucleic_chain = nucleic_by_entity.get(entity_id)
+        if is_nucleic_chain is None:
+            # No entity type (PDB) or unknown entity: infer from the chain.
+            # A protein chain with a bound nucleotide ligand must not get the
+            # protein sequence inserted into the BPSEQ.
+            is_nucleic_chain = nucleotide_count > 0 and nucleotide_count >= non_nucleotide_count
+
+        if is_nucleic_chain and poly:
+            positions.extend(
+                _positions_from_entity_sequence(
+                    chain, chain_residues, chain_missing, poly, sequence
+                )
             )
-            if (
-                sequence is not None
-                and label_number
-                and 1 <= label_number <= len(sequence)
-            ):
-                letter = sequence[label_number - 1]
-            entries.append((chain, letter, None))
-    return entries
+        else:
+            positions.extend(
+                _positions_from_residues(
+                    chain,
+                    chain_residues,
+                    chain_missing,
+                    sequence,
+                    include_missing=bool(is_nucleic_chain),
+                )
+            )
+
+    return positions
 
 
 @dataclass
@@ -649,12 +941,16 @@ class Structure3D:
             REMARK 465); empty when the source provides no such information.
         sequence_by_entity: Mapping from entity ID to the full one-letter
             sequence from the file header, if present.
+        entity_poly_seq: Mapping from entity ID to the ordered
+            ``_entity_poly_seq`` blueprint as ``(label_seq_id, comp_id)`` pairs.
     """
 
     residues: List[Residue3D]
     residue_map: Dict[Union[ResidueLabel, ResidueAuth], Residue3D] = field(init=False)
     missing_residues: List[MissingResidue] = field(default_factory=list)
     sequence_by_entity: Dict[str, str] = field(default_factory=dict)
+    entity_poly_seq: Dict[str, List[Tuple[int, str]]] = field(default_factory=dict)
+    is_nucleic_acid_by_entity: Dict[str, bool] = field(default_factory=dict)
 
     def __post_init__(self):
         """Populate residue_map for fast residue lookup by label/auth identifiers."""
@@ -678,7 +974,8 @@ class Structure3D:
     def extract_secondary_structure(
         self,
         base_interactions: BaseInteractions,
-        find_gaps: bool = False,
+        complete_sequence: bool = True,
+        detect_strand_breaks: bool = True,
         decompose_pseudoknot_free: bool = False,
     ) -> Tuple[Structure2D, "Mapping2D3D"]:
         """
@@ -686,7 +983,12 @@ class Structure3D:
 
         Args:
             base_interactions: Interactions
-            find_gaps: Whether to detect gaps in the structure
+            complete_sequence: If True, represent the full polymer sequence:
+                unobserved residues and modelled non-nucleotide positions are
+                inserted as unpaired entries and rendered as ``-`` in
+                dot-bracket notation.
+            detect_strand_breaks: If True, adjacent modelled residues that are
+                not covalently connected are separated by a strand break.
             decompose_pseudoknot_free: If True, structural elements (stems, hairpins,
                 loops, single strands) are decomposed from the pseudoknot-free
                 structure, but dot-bracket strings inside ``Strand`` objects
@@ -700,7 +1002,8 @@ class Structure3D:
         return extract_secondary_structure(
             self,
             base_interactions,
-            find_gaps,
+            complete_sequence,
+            detect_strand_breaks,
             decompose_pseudoknot_free,
         )
 
@@ -708,7 +1011,8 @@ class Structure3D:
 def extract_secondary_structure(
     structure: StructureLike,
     base_interactions: BaseInteractions,
-    find_gaps: bool = False,
+    complete_sequence: bool = True,
+    detect_strand_breaks: bool = True,
     decompose_pseudoknot_free: bool = False,
 ) -> Tuple[Structure2D, "Mapping2D3D"]:
     """Create a secondary structure representation from base interactions.
@@ -716,8 +1020,12 @@ def extract_secondary_structure(
     Args:
         structure: Structure providing residues and residue lookup.
         base_interactions: Interactions to convert.
-        find_gaps: Whether to detect gaps in the structure. Requires a
-            gap-aware structure with coordinates.
+        complete_sequence: If True, represent the full polymer sequence:
+            unobserved residues and modelled non-nucleotide positions are
+            inserted as unpaired entries and rendered as ``-`` in dot-bracket
+            notation.
+        detect_strand_breaks: If True, adjacent modelled residues that are not
+            covalently connected are separated by a strand break.
         decompose_pseudoknot_free: If True, structural elements are decomposed
             from the pseudoknot-free structure while retaining pseudoknot
             characters in dot-bracket strings.
@@ -729,7 +1037,8 @@ def extract_secondary_structure(
         structure,
         base_interactions.base_pairs,
         base_interactions.stackings,
-        find_gaps,
+        complete_sequence,
+        detect_strand_breaks,
     )
 
     full_dotbracket_str = mapping.bpseq.dot_bracket.structure
@@ -762,7 +1071,7 @@ def extract_secondary_structure(
         base_interactions.base_phosphate_interactions,
         base_interactions.other_interactions,
         mapping.bpseq,
-        mapping.bpseq_index_to_residue_map,
+        mapping.bpseq_index,
         mapping.dot_bracket,
         mapping.extended_dot_bracket,
         stems,
@@ -770,6 +1079,7 @@ def extract_secondary_structure(
         hairpins,
         loops,
         pseudoknot_stems,
+        mapping.bpseq_status,
     )
     return structure2d, mapping
 
@@ -789,7 +1099,8 @@ class Mapping2D3D:
     structure3d: StructureLike
     base_pairs2d: List[BasePair]
     stackings2d: List[Stacking]
-    find_gaps: bool
+    complete_sequence: bool = True
+    detect_strand_breaks: bool = True
 
     @cached_property
     def base_pairs(self) -> List[BasePair3D]:
@@ -865,57 +1176,117 @@ class Mapping2D3D:
             graph[pair.nt2_3d].add(pair.nt1_3d)
         return graph
 
-    def _nucleotide_entries(
-        self,
-    ) -> List[Tuple[Optional[str], str, Optional[ResidueLike]]]:
-        """Return ordered (chain, one-letter code, residue) nucleotide entries.
+    @cached_property
+    def sequence_positions(self) -> List[SequencePosition]:
+        """Return the full polymer sequence blueprint (all chains)."""
+        return _sequence_positions(self.structure3d)
 
-        Gap-aware mode requires a structure with coordinates and header
-        metadata. Identity-only structures are supported only with
-        ``find_gaps=False``.
+    @cached_property
+    def emitted_positions(self) -> List[SequencePosition]:
+        """Return the positions represented in the BpSeq.
+
+        With ``complete_sequence`` all polymer positions are emitted; without
+        it only modelled nucleotides are, which reproduces the historical
+        modelled-residues-only BpSeq.
         """
-        nucleotides = [
-            residue for residue in self.structure3d.residues if residue.is_nucleotide
-        ]
-        if not self.find_gaps:
-            return [
-                (residue.chain, residue.one_letter_name, residue)
-                for residue in nucleotides
-            ]
+        if self.complete_sequence:
+            return self.sequence_positions
+        return [position for position in self.sequence_positions if position.modelled]
 
-        if not isinstance(self.structure3d, GapAwareStructureLike):
-            raise TypeError(
-                "find_gaps=True requires a gap-aware structure such as Structure3D"
-            )
+    @cached_property
+    def position_to_emitted_index(self) -> Dict[int, int]:
+        """Map index in ``sequence_positions`` to index in ``emitted_positions``."""
+        return {
+            id(position): index + 1
+            for index, position in enumerate(self.emitted_positions)
+        }
 
-        return _residue_entries_with_missing(
-            nucleotides,
-            self.structure3d.missing_residues,
-            self.structure3d.sequence_by_entity,
-            True,
-        )
+    @cached_property
+    def bpseq_status(self) -> Dict[int, str]:
+        """Map BPSEQ index to position provenance (``modelled`` etc.)."""
+        return {
+            index + 1: position.status
+            for index, position in enumerate(self.emitted_positions)
+        }
+
+    @cached_property
+    def bpseq_index(self) -> Dict[int, Residue]:
+        """Map every BPSEQ index (including placeholders) to its identifier."""
+        return {
+            index + 1: Residue(position.label, position.auth)
+            for index, position in enumerate(self.emitted_positions)
+        }
+
+    @cached_property
+    def strand_breaks(self) -> List[int]:
+        """Return 1-based indices after which the backbone is broken.
+
+        Chain boundaries are always breaks.  When ``detect_strand_breaks`` is
+        set, two adjacent *modelled* positions that are consecutive in the
+        polymer sequence are also tested for an O3'-P covalent link; a failed
+        test marks a strand break (a nick or a physically separate strand).
+        """
+        emitted = self.emitted_positions
+        if not emitted:
+            return []
+
+        full = self.sequence_positions
+        full_index = {id(position): index for index, position in enumerate(full)}
+        breaks: List[int] = []
+
+        for index in range(1, len(emitted)):
+            previous = emitted[index - 1]
+            current = emitted[index]
+            if previous.chain != current.chain:
+                breaks.append(index)
+                continue
+
+            if not self.detect_strand_breaks:
+                continue
+            if not (previous.modelled and current.modelled):
+                continue
+            # Only test residues that are immediate neighbours in the full
+            # sequence; an inserted unobserved residue between them means the
+            # missing coordinates, not a nick.
+            if full_index[id(current)] != full_index[id(previous)] + 1:
+                continue
+            connector = previous.residue
+            next_residue = current.residue
+            if connector is None or next_residue is None:
+                continue
+            if not getattr(connector, "atoms", ()) or not getattr(
+                next_residue, "atoms", ()
+            ):
+                # identity-only synthetic residues carry no coordinates
+                continue
+            is_connected = getattr(connector, "is_connected", None)
+            if is_connected is None:
+                continue
+            if not is_connected(next_residue):
+                breaks.append(index)
+
+        return breaks
 
     @cached_property
     def strands_sequences(self) -> List[Tuple[str, str]]:
         """Return sequences per chain as (chain_id, sequence) tuples.
 
-        If find_gaps=True, gaps between non-connected residues are
-        represented with '?' characters; residues reported as missing in the
-        file header (structure3d.missing_residues) are inserted with their
-        real one-letter codes.
+        With ``complete_sequence`` this is the full polymer sequence; positions
+        without a modelled nucleotide use their known letter (``X`` or ``?``
+        when unknown).
         """
-        entries = self._nucleotide_entries()
+        entries = self.emitted_positions
 
         if not entries:
             return []
 
-        result = [(entries[0][0], [entries[0][1]])]
+        result = [(entries[0].chain, [entries[0].letter])]
 
-        for chain, letter, _ in entries[1:]:
-            if chain != result[-1][0]:
-                result.append((chain, [letter]))
+        for entry in entries[1:]:
+            if entry.chain != result[-1][0]:
+                result.append((entry.chain, [entry.letter]))
             else:
-                result[-1][1].append(letter)
+                result[-1][1].append(entry.letter)
 
         return [(chain, "".join(sequence)) for chain, sequence in result]
 
@@ -981,28 +1352,24 @@ class Mapping2D3D:
     def __generate_bpseq(self, base_pairs) -> Tuple[BpSeq, Dict[int, Residue3D]]:
         """Generates BpSeq entries and a map from index to Residue3D.
 
-        All chains are concatenated into one continuous index space.  The
-        last index of each chain is recorded in ``strand_breaks`` so that
-        downstream element decomposition never produces structural
-        elements spanning a chain boundary.  Gap placeholders inserted by
-        ``find_gaps=True`` keep their chain id and therefore do not
-        introduce breaks.
+        All chains are concatenated into one continuous index space.  Every
+        position of the polymer sequence gets an entry; positions without a
+        modelled nucleotide are unpaired and marked ``observed=False`` so
+        dot-bracket notation renders them as ``-``.  ``strand_breaks``
+        contains chain boundaries and, when enabled, connectivity nicks.
         """
-        entries = self._nucleotide_entries()
+        positions = self.emitted_positions
         result: Dict[int, List] = {}
         residue_map: Dict[Residue3D, int] = {}
         index_to_residue_map: Dict[int, Residue3D] = {}
-        strand_breaks: List[int] = []
-        previous_chain = None
 
-        for position, (chain, letter, residue) in enumerate(entries, start=1):
-            if position > 1 and chain != previous_chain:
-                strand_breaks.append(position - 1)
-            result[position] = [position, letter, 0]
-            if residue is not None:
-                residue_map[residue] = position
-                index_to_residue_map[position] = residue
-            previous_chain = chain
+        for position, sequence_position in enumerate(positions, start=1):
+            observed = sequence_position.modelled
+            result[position] = [position, sequence_position.letter, 0, observed]
+            residue = sequence_position.residue
+            if observed and residue is not None:
+                residue_map[residue] = position  # type: ignore[index]
+                index_to_residue_map[position] = residue  # type: ignore[assignment]
 
         for base_pair in base_pairs:
             j = residue_map.get(base_pair.nt1_3d, None)
@@ -1014,10 +1381,10 @@ class Mapping2D3D:
 
         return BpSeq(
             [
-                Entry(index_, sequence, pair)
-                for index_, sequence, pair in result.values()
+                Entry(index_, sequence, pair, observed)
+                for index_, sequence, pair, observed in result.values()
             ],
-            strand_breaks,
+            self.strand_breaks,
         ), index_to_residue_map
 
     def find_residue_for_entry(self, entry: Entry) -> Optional[Residue3D]:

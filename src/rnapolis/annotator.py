@@ -32,7 +32,6 @@ from rnapolis.common import (
 )
 from rnapolis.parser import read_3d_structure
 from rnapolis.tertiary import (
-    AVERAGE_OXYGEN_PHOSPHORUS_DISTANCE_COVALENT,
     BASE_ACCEPTORS,
     BASE_ATOMS,
     BASE_DONORS,
@@ -827,13 +826,23 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("input", help="Path to PDB or mmCIF file")
     parser.add_argument(
-        "-f",
-        "--find-gaps",
-        action="store_true",
+        "--complete-sequence",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help=(
-            "(optional) if set, the program will detect gaps and break the PDB "
-            "chain into two or more strands; the gap is defined as O3'-P "
-            f"distance greater then {1.5 * AVERAGE_OXYGEN_PHOSPHORUS_DISTANCE_COVALENT}"
+            "represent the full polymer sequence in the BPSEQ: unobserved "
+            "residues and modelled non-nucleotide positions are inserted as "
+            "unpaired entries and rendered as '-' in dot-bracket notation "
+            "(default: enabled)"
+        ),
+    )
+    parser.add_argument(
+        "--detect-strand-breaks",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "detect strand breaks from missing O3'-P covalent links between "
+            "adjacent modelled residues (default: enabled)"
         ),
     )
     add_common_output_arguments(parser)
@@ -843,7 +852,10 @@ def main():
     structure3d = read_3d_structure(file, None)
     base_interactions = extract_base_interactions(structure3d)
     structure2d, mapping = structure3d.extract_secondary_structure(
-        base_interactions, args.find_gaps, args.decompose_pseudoknot_free
+        base_interactions,
+        complete_sequence=args.complete_sequence,
+        detect_strand_breaks=args.detect_strand_breaks,
+        decompose_pseudoknot_free=args.decompose_pseudoknot_free,
     )
 
     handle_output_arguments(args, structure2d, mapping, args.input)

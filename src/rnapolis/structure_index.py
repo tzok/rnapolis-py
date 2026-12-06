@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from typing import IO, Dict, List, Optional, Set, Tuple, Union
 
-from rnapolis.common import ResidueAuth, ResidueLabel
+from rnapolis.common import MissingResidue, ResidueAuth, ResidueLabel
 from rnapolis.parser import (
     _mmcif_value,
     _read_mmcif_data,
@@ -11,12 +11,15 @@ from rnapolis.parser import (
     get_one_letter_name,
     get_residue_name,
     is_cif,
+    parse_entity_poly_seq_cif_block,
+    parse_missing_residues_cif_block,
+    parse_missing_residues_pdb,
     parse_pdb,
     try_parse_int,
 )
 from rnapolis.tertiary import Atom, Residue3D, is_nucleotide_from_atoms
 
-CRITICAL_ATOM_NAMES = frozenset({"P", "O5'", "C1'", "N9", "N1"})
+CRITICAL_ATOM_NAMES = frozenset({"P", "O5'", "O3'", "C1'", "N9", "N1"})
 
 ResidueKey = Tuple[Optional[ResidueLabel], Optional[ResidueAuth], int]
 
@@ -27,6 +30,10 @@ class StructureIndex:
 
     residues: List[Residue3D]
     residue_map: Dict[Union[ResidueLabel, ResidueAuth], Residue3D] = field(init=False)
+    missing_residues: List[MissingResidue] = field(default_factory=list)
+    sequence_by_entity: Dict[str, str] = field(default_factory=dict)
+    entity_poly_seq: Dict[str, List[Tuple[int, str]]] = field(default_factory=dict)
+    is_nucleic_acid_by_entity: Dict[str, bool] = field(default_factory=dict)
 
     def __post_init__(self):
         """Populate the label/auth residue lookup table."""
@@ -90,9 +97,10 @@ def _build_residue(
         auth,
         model,
         one_letter_name,
-        (),
+        tuple(critical_atoms.values()),
         residue_name,
         nucleotide_hint=nucleotide,
+        entity_id_hint=entity_id,
     )
 
 
@@ -126,7 +134,12 @@ def _read_cif_index(cif_or_pdb: IO[str], model: Optional[int]) -> StructureIndex
 
     modified: Dict[Union[ResidueLabel, ResidueAuth], str] = {}
     sequence_by_entity: Dict[str, str] = {}
-    _read_cif_metadata(block, modified, sequence_by_entity)
+    is_nucleic_acid_by_entity: Dict[str, bool] = {}
+    _read_cif_metadata(
+        block, modified, sequence_by_entity, is_nucleic_acid_by_entity
+    )
+    missing_residues = parse_missing_residues_cif_block(block)
+    entity_poly_seq = parse_entity_poly_seq_cif_block(block)
 
     attributes = atom_site.getAttributeList()
     columns = {name: index for index, name in enumerate(attributes)}
@@ -229,13 +242,20 @@ def _read_cif_index(cif_or_pdb: IO[str], model: Optional[int]) -> StructureIndex
             _store_critical_atom(current_critical_atoms, atom_name, atom)
 
     flush()
-    return StructureIndex(residues)
+    return StructureIndex(
+        residues,
+        missing_residues=missing_residues,
+        sequence_by_entity=sequence_by_entity,
+        entity_poly_seq=entity_poly_seq,
+        is_nucleic_acid_by_entity=is_nucleic_acid_by_entity,
+    )
 
 
 def _read_cif_metadata(
     block,
     modified: Dict[Union[ResidueLabel, ResidueAuth], str],
     sequence_by_entity: Dict[str, str],
+    is_nucleic_acid_by_entity: Dict[str, bool],
 ) -> None:
     """Read modified-residue and entity-sequence metadata from an mmCIF block."""
     mod_residue = block.getObj("pdbx_struct_mod_residue")
@@ -278,11 +298,19 @@ def _read_cif_metadata(
         columns = {name: index for index, name in enumerate(attributes)}
         for row in entity_poly.getRowList():
             entity_id = _mmcif_value(_row_value(row, columns, "entity_id"))
+            type_ = _mmcif_value(_row_value(row, columns, "type"))
             sequence = _mmcif_value(
                 _row_value(row, columns, "pdbx_seq_one_letter_code_can")
             )
             if entity_id and sequence:
                 sequence_by_entity[entity_id] = sequence.replace("\n", "")
+            if entity_id and type_:
+                is_nucleic_acid_by_entity[entity_id] = type_ in (
+                    "peptide nucleic acid",
+                    "polydeoxyribonucleotide",
+                    "polydeoxyribonucleotide/polyribonucleotide hybrid",
+                    "polyribonucleotide",
+                )
 
     entity = block.getObj("entity")
     if entity:
@@ -340,7 +368,9 @@ def _read_pdb_index(pdb: IO[str], model: Optional[int]) -> StructureIndex:
             _store_critical_atom(current_critical_atoms, atom.name, atom)
 
     flush()
-    return StructureIndex(residues)
+    return StructureIndex(
+        residues, missing_residues=parse_missing_residues_pdb(pdb)
+    )
 
 
 def _row_value(row, columns: Dict[str, int], name: str):

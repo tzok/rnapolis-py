@@ -122,10 +122,8 @@ def test_blunt_end_duplex_has_no_spurious_hairpin():
     assert (stems[0].strand3p.first, stems[0].strand3p.last) == (9, 16)
     assert hairpins == []
     assert loops == []
-    assert single_strand_flags(single_strands) == {
-        (False, True, 8, 8),
-        (True, False, 9, 9),
-    }
+    # both junction pieces are exclusively stem boundary bases: not single strands
+    assert single_strand_flags(single_strands) == set()
     assert_strands_do_not_cross_break(
         stems, single_strands, hairpins, loops, BLUNT_BREAKS
     )
@@ -144,7 +142,6 @@ def test_sticky_end_duplex_has_no_spurious_hairpin():
     assert loops == []
     assert single_strand_flags(single_strands) == {
         (True, False, 1, 4),
-        (False, True, 9, 9),
         (True, False, 10, 13),
     }
     assert_strands_do_not_cross_break(
@@ -163,8 +160,9 @@ def test_detached_unpaired_chain_is_not_absorbed():
     assert len(stems) == 1
     assert [(h.strand.first, h.strand.last) for h in hairpins] == [(3, 8)]
     assert loops == []
-    # only chain A's stem-closed 3' terminus; chain B yields no element
-    assert single_strand_flags(single_strands) == {(False, True, 10, 10)}
+    # only chain A's all-paired stem-closed terminus exists; it is not a
+    # single strand, and chain B yields no element
+    assert single_strand_flags(single_strands) == set()
     assert_strands_do_not_cross_break(
         stems, single_strands, hairpins, loops, DETACHED_BREAKS
     )
@@ -188,10 +186,8 @@ def test_independent_per_chain_hairpins_have_no_bridge():
         (13, 18),
     ]
     assert loops == []
-    assert single_strand_flags(single_strands) == {
-        (False, True, 10, 10),
-        (True, False, 11, 11),
-    }
+    # junction pieces are all stem boundary bases, hence not single strands
+    assert single_strand_flags(single_strands) == set()
     assert_strands_do_not_cross_break(
         stems, single_strands, hairpins, loops, TWO_HAIRPIN_BREAKS
     )
@@ -215,9 +211,6 @@ def test_stem_split_across_chain_junction():
     assert loops == []
     assert single_strand_flags(single_strands) == {
         (True, False, 1, 5),
-        (False, True, 8, 8),
-        (True, False, 9, 9),
-        (False, False, 16, 17),
     }
     assert_strands_do_not_cross_break(
         stems, single_strands, hairpins, loops, SPLIT_STEM_BREAKS
@@ -250,10 +243,7 @@ def test_from_dotbracket_multistrand_derives_breaks():
     stems, single_strands, hairpins, loops = bpseq.elements
     assert len(stems) == 1
     assert hairpins == []
-    assert single_strand_flags(single_strands) == {
-        (False, True, 8, 8),
-        (True, False, 9, 9),
-    }
+    assert single_strand_flags(single_strands) == set()
 
 
 # T8: strand breaks survive the pseudoknot-free and isolated-pair
@@ -277,7 +267,7 @@ def test_transformations_preserve_breaks():
     assert without_isolated.entries[10].pair == 0
     stems, single_strands, hairpins, loops = without_isolated.elements
     assert [(h.strand.first, h.strand.last) for h in hairpins] == [(3, 7)]
-    assert single_strand_flags(single_strands) == {(False, True, 9, 9)}
+    assert single_strand_flags(single_strands) == set()
 
 
 # T9: orjson must be able to serialize a BpSeq carrying strand breaks (the
@@ -337,10 +327,8 @@ def test_6inq_two_chain_pairing_has_no_spurious_hairpin():
     assert (stems[0].strand3p.first, stems[0].strand3p.last) == (2, 2)
     assert hairpins == []
     assert loops == []
-    assert single_strand_flags(single_strands) == {
-        (False, True, 1, 1),
-        (True, False, 2, 2),
-    }
+    # the two junction residues are a single base pair, not two single strands
+    assert single_strand_flags(single_strands) == set()
 
 
 # T11: property-style guard over shipped multi-chain structures: no element
@@ -432,14 +420,11 @@ def test_synthetic_two_chain_duplex_via_extract_secondary_structure():
     base_interactions = BaseInteractions(base_pairs, [], [], [], [])
 
     structure2d, mapping = extract_secondary_structure(
-        structure3d, base_interactions, find_gaps=False
+        structure3d, base_interactions
     )
 
     assert mapping.bpseq.strand_breaks == [8]
     assert structure2d.hairpins == []
     assert len(structure2d.stems) == 1
-    assert single_strand_flags(structure2d.single_strands) == {
-        (False, True, 8, 8),
-        (True, False, 9, 9),
-    }
+    assert single_strand_flags(structure2d.single_strands) == set()
     assert_no_element_strand_spans_multiple_chains(mapping)
