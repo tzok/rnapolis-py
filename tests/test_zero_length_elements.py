@@ -284,6 +284,21 @@ def test_multistrand_dot_bracket_accepts_dashes():
     assert bpseq.entries[0].pair == 4
 
 
+def test_multistrand_dot_bracket_accepts_lowercase_and_unknown_letters():
+    multi = MultiStrandDotBracket.from_multiline_string(
+        ">A\ngaX?\n(--)\n"
+    )
+
+    assert multi.sequence == "gaX?"
+    assert multi.structure == "(--)"
+    assert [entry.sequence for entry in BpSeq.from_dotbracket(multi).entries] == [
+        "g",
+        "a",
+        "X",
+        "?",
+    ]
+
+
 def test_dot_bracket_dash_round_trip():
     bpseq = BpSeq.from_dotbracket(DotBracket("GAGC", "(--)"))
 

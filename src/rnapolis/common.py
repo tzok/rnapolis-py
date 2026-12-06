@@ -1579,7 +1579,7 @@ class MultiStrandDotBracket(DotBracket):
         first = 1
 
         for match in re.finditer(
-            r"((>.*?\n)?([ACGTURYSWKMBDHVNXx?.-]+)\n([.()\[\]{}<>A-Za-z-]+))",
+            r"((>.*?\n)?([ACGTURYSWKMBDHVNacgturyswkmbdhvnXx?.-]+)\n([.()\[\]{}<>A-Za-z-]+))",
             input,
         ):
             sequence = match.group(3)
