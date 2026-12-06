@@ -578,14 +578,20 @@ class Strand:
 
 @dataclass
 class SingleStrand:
-    """Single-stranded region (5', 3' or internal)."""
+    """Single-stranded region (5', 3' or internal).
+
+    ``contains_unobserved`` is True when any position in the strand is a
+    non-modelled polymer position (rendered as ``-`` in dot-bracket).
+    """
 
     strand: Strand
     is5p: bool
     is3p: bool
+    contains_unobserved: bool = False
 
     def __post_init__(self):
-        """Cache a human-readable description string."""
+        """Derive the unobserved flag and cache a human-readable description."""
+        self.contains_unobserved = "-" in self.strand.structure
         self.description = str(self)
 
     def __str__(self):
@@ -599,10 +605,16 @@ class SingleStrand:
 
 @dataclass
 class Stem:
-    """Paired stem defined by two complementary strands."""
+    """Paired stem defined by two complementary strands.
+
+    ``contains_unobserved`` is True when either strand covers a non-modelled
+    polymer position.  Stems built by :meth:`BpSeq.compute_elements` are
+    always contiguous modelled nucleotides, so this is normally False.
+    """
 
     strand5p: Strand
     strand3p: Strand
+    contains_unobserved: bool = False
 
     @staticmethod
     def from_bpseq_entries(
@@ -627,7 +639,10 @@ class Stem:
         )
 
     def __post_init__(self):
-        """Cache a human-readable description string."""
+        """Derive the unobserved flag and cache a human-readable description."""
+        self.contains_unobserved = (
+            "-" in self.strand5p.structure or "-" in self.strand3p.structure
+        )
         self.description = str(self)
 
     def __str__(self):
@@ -642,12 +657,18 @@ class Stem:
 
 @dataclass
 class Hairpin:
-    """Hairpin loop represented by a single strand."""
+    """Hairpin loop represented by a single strand.
+
+    ``contains_unobserved`` is True when the hairpin loop contains
+    non-modelled polymer positions (rendered as ``-``).
+    """
 
     strand: Strand
+    contains_unobserved: bool = False
 
     def __post_init__(self):
-        """Cache a human-readable description string."""
+        """Derive the unobserved flag and cache a human-readable description."""
+        self.contains_unobserved = "-" in self.strand.structure
         self.description = str(self)
 
     def __str__(self):
@@ -657,12 +678,18 @@ class Hairpin:
 
 @dataclass
 class Loop:
-    """Multi-strand loop consisting of several contiguous strands."""
+    """Multi-strand loop consisting of several contiguous strands.
+
+    ``contains_unobserved`` is True when any constituent strand contains
+    non-modelled polymer positions (rendered as ``-``).
+    """
 
     strands: List[Strand]
+    contains_unobserved: bool = False
 
     def __post_init__(self):
-        """Cache a human-readable description string."""
+        """Derive the unobserved flag and cache a human-readable description."""
+        self.contains_unobserved = any("-" in strand.structure for strand in self.strands)
         self.description = str(self)
 
     def __str__(self):

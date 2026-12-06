@@ -89,6 +89,7 @@ def test_real_tails_are_still_single_strands():
     assert [(s.strand.first, s.strand.last) for s in single_strands] == [(1, 5)]
     assert single_strands[0].is5p is True
     assert single_strands[0].is3p is False
+    assert single_strands[0].contains_unobserved is False
     assert_no_all_paired_single_strands(bpseq, single_strands)
 
 
@@ -104,6 +105,7 @@ def test_zero_linker_four_way_junction_loop_is_kept():
     found = pure_stem_loops(loops)
     assert len(found) == 1
     assert len(found[0].strands) == 4
+    assert found[0].contains_unobserved is False
     assert [(s.first, s.last) for s in found[0].strands] == [
         (1, 2),
         (3, 4),
@@ -176,6 +178,7 @@ def test_unobserved_loop_is_inserted_and_rendered_as_dash():
     assert structure2d.dot_bracket.splitlines()[-1] == "(--)"
     assert [(h.strand.first, h.strand.last) for h in structure2d.hairpins] == [(1, 4)]
     assert structure2d.hairpins[0].strand.structure == "(--)"
+    assert structure2d.hairpins[0].contains_unobserved is True
     assert mapping.bpseq_status == {
         1: "modelled",
         2: "unobserved",
