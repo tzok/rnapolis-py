@@ -761,7 +761,13 @@ class BpSeq:
             entries[j].pair = i + 1
         if strand_breaks is None and isinstance(dot_bracket, MultiStrandDotBracket):
             strand_breaks = [strand.last for strand in dot_bracket.strands[:-1]]
-        return BpSeq(entries, strand_breaks)
+        result = BpSeq(entries, strand_breaks)
+        # Keep the original bracket characters so that without_pseudoknots()
+        # can remove the stems that were pseudoknotted in the source notation.
+        # (The derived BpSeq.dot_bracket re-assigns bracket orders and may
+        # promote a pseudoknot stem to '(' - losing that information.)
+        result._original_structure = dot_bracket.structure
+        return result
 
     def __post_init__(self):
         """Build internal mapping from indices to their pairing partners."""
@@ -901,7 +907,8 @@ class BpSeq:
         dotbracket_str = (
             dotbracket_override
             if dotbracket_override is not None
-            else self.dot_bracket.structure
+            else getattr(self, "_original_structure", None)
+            or self.dot_bracket.structure
         )
 
         stems, single_strands, hairpins, loops = [], [], [], []
@@ -1383,8 +1390,14 @@ class BpSeq:
             New BPSEQ object with all pseudoknots removed. Strand breaks
             are preserved.
         """
+        original = getattr(self, "_original_structure", None)
+        if original is not None and len(original) == len(self.entries):
+            structure = re.sub(r"[\[\]\{\}\<\>A-Za-z]", ".", original)
+            dot_bracket = DotBracket(self.sequence, structure)
+        else:
+            dot_bracket = self.dot_bracket.without_pseudoknots()
         return BpSeq.from_dotbracket(
-            self.dot_bracket.without_pseudoknots(),
+            dot_bracket,
             strand_breaks=self.strand_breaks,
         )
 
