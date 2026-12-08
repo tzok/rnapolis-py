@@ -107,6 +107,7 @@ def parse_external_output(
     tool: ExternalTool,
     structure3d: StructureLike,
     altloc: str = "first",
+    model: int = 1,
 ) -> BaseInteractions:
     """
     Parse the output from an external tool (FR3D, DSSR, etc.) and convert it to BaseInteractions.
@@ -116,6 +117,7 @@ def parse_external_output(
         tool: The external tool that generated the output
         structure3d: The 3D structure parsed from PDB/mmCIF
         altloc: Alternative-location policy for NAPAIR input (``first`` or ``skip``)
+        model: NAPAIR model number to keep (default 1; 0 keeps all models)
 
     Returns:
         BaseInteractions object containing the interactions found by the external tool
@@ -137,7 +139,9 @@ def parse_external_output(
     elif tool in (ExternalTool.NAPAIR, ExternalTool.DNATCO):
         if tool == ExternalTool.DNATCO:
             logging.warning("'dnatco' is a deprecated alias for 'napair'")
-        return parse_napair_output(file_paths, structure3d, altloc=altloc)
+        return parse_napair_output(
+            file_paths, structure3d, altloc=altloc, model=model
+        )
     else:
         raise ValueError(f"Unsupported external tool: {tool}")
 
@@ -151,6 +155,7 @@ def process_external_tool_output(
     complete_sequence: bool = True,
     detect_strand_breaks: bool = True,
     altloc: str = "first",
+    model: int = 1,
 ) -> Tuple[Structure2D, Mapping2D3D]:
     """
     Process external tool output and create a secondary structure representation.
@@ -171,6 +176,7 @@ def process_external_tool_output(
         detect_strand_breaks: If True, detect connectivity-based strand breaks.
         altloc: Alternative-location policy for NAPAIR input: ``"first"``
             (default) keeps one conformer, ``"skip"`` drops every altloc row.
+        model: NAPAIR model number to keep (default 1; 0 keeps all models).
 
     Returns:
         A tuple containing the Structure2D object and the Mapping2D3D object.
@@ -187,7 +193,7 @@ def process_external_tool_output(
         file_paths_to_process = external_file_paths
 
     base_interactions = parse_external_output(
-        file_paths_to_process, tool, structure3d, altloc=altloc
+        file_paths_to_process, tool, structure3d, altloc=altloc, model=model
     )
 
     # Extract secondary structure using the external tool's interactions
@@ -244,6 +250,15 @@ def main():
             "row that mentions an alternative location"
         ),
     )
+    parser.add_argument(
+        "--model",
+        type=int,
+        default=1,
+        help=(
+            "NAPAIR model number to keep (default: 1); use 0 to keep all "
+            "models"
+        ),
+    )
     args = parser.parse_args()
 
     file = handle_input_file(args.input)
@@ -267,6 +282,7 @@ def main():
         args.complete_sequence,
         args.detect_strand_breaks,
         args.altloc,
+        args.model,
     )
 
     handle_output_arguments(args, structure2d, mapping, args.input)

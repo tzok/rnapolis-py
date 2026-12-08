@@ -99,6 +99,17 @@ def _has_symmetry(row: Mapping[str, Any]) -> bool:
     )
 
 
+def _row_model(row: Mapping[str, Any]) -> int | None:
+    """Return the NAPAIR model number of a row (missing means model 1)."""
+    value = _clean(row.get("model"))
+    if value is None:
+        return 1
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _first_altloc_label(rows: List[Mapping[str, Any]]) -> Any:
     """Return the first non-empty alternative-location label in the file."""
     for row in rows:
@@ -313,13 +324,14 @@ def parse_napair_output(
     file_paths: List[str],
     structure3d: StructureLike,
     altloc: str = "first",
+    model: int = 1,
 ) -> BaseInteractions:
     """
     Parse NAPAIR output files and convert to BaseInteractions.
 
     Supports the CSV, JSON, and JSON Lines formats produced by NAPAIR's
     assign_in_structure.py. Rows describing symmetry-generated residues are
-    skipped. The model column is currently ignored.
+    skipped. Only one NAPAIR model is used by default.
 
     Args:
         file_paths: List of paths to NAPAIR output files containing basepair interactions
@@ -328,6 +340,9 @@ def parse_napair_output(
             first non-empty conformer label encountered in each file and drops
             rows belonging to other conformers; ``"skip"`` drops every row that
             mentions an alternative location.
+        model: NAPAIR model number to keep (default ``1``); ``0`` keeps all
+            models.  Rows from other models are ignored so the analysis is
+            uniform across structures.
 
     Returns:
         BaseInteractions object containing the interactions found by NAPAIR
@@ -337,6 +352,9 @@ def parse_napair_output(
             f"Unknown NAPAIR altloc policy {altloc!r}; "
             f"expected one of {', '.join(ALT_LOC_POLICIES)}"
         )
+    if model < 0:
+        raise ValueError("NAPAIR model must be >= 0 (0 keeps all models)")
+    selected_model = model or None
 
     bp_interactions: list[BasePair] = []
 
@@ -345,11 +363,22 @@ def parse_napair_output(
         logging.info(f"Processing NAPAIR file: {file_path}")
         rows = _read_rows(file_path)
         _validate_rows(file_path, rows)
-        selected_altloc = _first_altloc_label(rows) if altloc == "first" else None
+        selected_altloc = None
+        if altloc == "first":
+            altloc_rows = [
+                row
+                for row in rows
+                if selected_model is None or _row_model(row) == selected_model
+            ]
+            selected_altloc = _first_altloc_label(altloc_rows)
         kept_rows = 0
         dropped_altloc = 0
         skipped_symmetry = 0
+        skipped_model = 0
         for row in rows:
+            if selected_model is not None and _row_model(row) != selected_model:
+                skipped_model += 1
+                continue
             if _has_symmetry(row):
                 skipped_symmetry += 1
                 continue
@@ -370,6 +399,11 @@ def parse_napair_output(
             bp_interactions.append(interaction)
             kept_rows += 1
 
+        if selected_model is not None and skipped_model:
+            logging.info(
+                f"NAPAIR model: {file_path} kept model {selected_model}; "
+                f"skipped {skipped_model} rows from other models"
+            )
         if altloc == "first" and selected_altloc is not None:
             logging.info(
                 f"NAPAIR altloc: {file_path} uses conformer "
