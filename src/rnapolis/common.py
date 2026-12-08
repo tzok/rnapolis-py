@@ -1237,9 +1237,11 @@ class BpSeq:
         try:
             logging.debug(f"POA: problem formulation\n{problem}")
             stats = problem.solve(solver)
-        except pulp.PulpSolverError:
+        except pulp.PulpSolverError as error:
             logging.warning(
-                "POA: failed to solve problem using MILP approach, fallback to FCFS"
+                "POA: failed to solve problem using MILP approach, "
+                "fallback to FCFS: %s",
+                error,
             )
             return self.fcfs
 
