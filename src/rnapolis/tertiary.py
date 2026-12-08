@@ -943,6 +943,8 @@ class Structure3D:
             sequence from the file header, if present.
         entity_poly_seq: Mapping from entity ID to the ordered
             ``_entity_poly_seq`` blueprint as ``(label_seq_id, comp_id)`` pairs.
+        copy_chains: Mapping from a synthetic symmetry-copy chain (for example
+            ``A#2``) to ``{"copy_of": "A", "symmetry_id": "2"}``.
     """
 
     residues: List[Residue3D]
@@ -951,6 +953,7 @@ class Structure3D:
     sequence_by_entity: Dict[str, str] = field(default_factory=dict)
     entity_poly_seq: Dict[str, List[Tuple[int, str]]] = field(default_factory=dict)
     is_nucleic_acid_by_entity: Dict[str, bool] = field(default_factory=dict)
+    copy_chains: Dict[str, Dict[str, str]] = field(default_factory=dict)
 
     def __post_init__(self):
         """Populate residue_map for fast residue lookup by label/auth identifiers."""
@@ -1080,6 +1083,7 @@ def extract_secondary_structure(
         loops,
         pseudoknot_stems,
         mapping.bpseq_status,
+        bpseq_copy_of=mapping.bpseq_copy_of,
     )
     return structure2d, mapping
 
@@ -1216,6 +1220,19 @@ class Mapping2D3D:
             index + 1: Residue(position.label, position.auth)
             for index, position in enumerate(self.emitted_positions)
         }
+
+    @cached_property
+    def bpseq_copy_of(self) -> Dict[int, Dict[str, str]]:
+        """Map BPSEQ indices in synthetic symmetry strands to copy metadata."""
+        copies = getattr(self.structure3d, "copy_chains", None) or {}
+        if not copies:
+            return {}
+        result: Dict[int, Dict[str, str]] = {}
+        for index, position in enumerate(self.emitted_positions, start=1):
+            info = copies.get(position.chain)
+            if info is not None:
+                result[index] = dict(info)
+        return result
 
     @cached_property
     def strand_breaks(self) -> List[int]:

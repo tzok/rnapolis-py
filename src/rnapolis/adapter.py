@@ -20,6 +20,7 @@ from rnapolis.annotator import (
 from rnapolis.common import BaseInteractions, Structure2D
 from rnapolis.contracts import StructureLike
 from rnapolis.structure_index import read_structure_index
+from rnapolis.symmetry import SymmetryInfo, read_symmetry_info
 from rnapolis.tertiary import (
     Mapping2D3D,
     extract_secondary_structure,
@@ -108,6 +109,9 @@ def parse_external_output(
     structure3d: StructureLike,
     altloc: str = "first",
     model: int = 1,
+    symmetry: SymmetryInfo | None = None,
+    assembly_id: str | None = None,
+    full_assembly: bool = False,
 ) -> BaseInteractions:
     """
     Parse the output from an external tool (FR3D, DSSR, etc.) and convert it to BaseInteractions.
@@ -118,6 +122,9 @@ def parse_external_output(
         structure3d: The 3D structure parsed from PDB/mmCIF
         altloc: Alternative-location policy for NAPAIR input (``first`` or ``skip``)
         model: NAPAIR model number to keep (default 1; 0 keeps all models)
+        symmetry: Operator/assembly metadata for the structure
+        assembly_id: Biological assembly to keep (NAPAIR only)
+        full_assembly: Also materialise copies without NAPAIR pairs (NAPAIR only)
 
     Returns:
         BaseInteractions object containing the interactions found by the external tool
@@ -140,7 +147,13 @@ def parse_external_output(
         if tool == ExternalTool.DNATCO:
             logging.warning("'dnatco' is a deprecated alias for 'napair'")
         return parse_napair_output(
-            file_paths, structure3d, altloc=altloc, model=model
+            file_paths,
+            structure3d,
+            altloc=altloc,
+            model=model,
+            symmetry=symmetry,
+            assembly_id=assembly_id,
+            full_assembly=full_assembly,
         )
     else:
         raise ValueError(f"Unsupported external tool: {tool}")
@@ -156,6 +169,9 @@ def process_external_tool_output(
     detect_strand_breaks: bool = True,
     altloc: str = "first",
     model: int = 1,
+    symmetry: SymmetryInfo | None = None,
+    assembly_id: str | None = None,
+    full_assembly: bool = False,
 ) -> Tuple[Structure2D, Mapping2D3D]:
     """
     Process external tool output and create a secondary structure representation.
@@ -177,6 +193,9 @@ def process_external_tool_output(
         altloc: Alternative-location policy for NAPAIR input: ``"first"``
             (default) keeps one conformer, ``"skip"`` drops every altloc row.
         model: NAPAIR model number to keep (default 1; 0 keeps all models).
+        symmetry: Operator/assembly metadata for the structure.
+        assembly_id: Biological assembly to keep (NAPAIR only).
+        full_assembly: Also materialise copies without NAPAIR pairs (NAPAIR only).
 
     Returns:
         A tuple containing the Structure2D object and the Mapping2D3D object.
@@ -193,7 +212,14 @@ def process_external_tool_output(
         file_paths_to_process = external_file_paths
 
     base_interactions = parse_external_output(
-        file_paths_to_process, tool, structure3d, altloc=altloc, model=model
+        file_paths_to_process,
+        tool,
+        structure3d,
+        altloc=altloc,
+        model=model,
+        symmetry=symmetry,
+        assembly_id=assembly_id,
+        full_assembly=full_assembly,
     )
 
     # Extract secondary structure using the external tool's interactions
@@ -259,9 +285,68 @@ def main():
             "models"
         ),
     )
+    parser.add_argument(
+        "--symmetry",
+        choices=["skip", "biological"],
+        default="skip",
+        help=(
+            "NAPAIR symmetry policy: skip every symmetry-generated row "
+            "(default), or keep rows that belong to --assembly and move the "
+            "symmetry partner to a synthetic copy chain (e.g. A#2)"
+        ),
+    )
+    parser.add_argument(
+        "--assembly",
+        help=(
+            "biological assembly id to keep; requires --symmetry biological. "
+            "Use --list-assemblies to see the available ids"
+        ),
+    )
+    parser.add_argument(
+        "--full-assembly",
+        action="store_true",
+        help=(
+            "with --symmetry biological, also materialise assembly copies "
+            "that carry no NAPAIR pair"
+        ),
+    )
+    parser.add_argument(
+        "--list-assemblies",
+        action="store_true",
+        help="print the structure's biological assemblies as TSV and exit",
+    )
     args = parser.parse_args()
 
+    if args.symmetry == "biological" and args.assembly is None:
+        parser.error("--symmetry biological requires --assembly ID")
+    if args.assembly is not None and args.symmetry != "biological":
+        parser.error("--assembly requires --symmetry biological")
+
     file = handle_input_file(args.input)
+    symmetry_info = None
+    if args.symmetry == "biological" or args.list_assemblies:
+        symmetry_info = read_symmetry_info(file)
+
+    if args.list_assemblies:
+        if symmetry_info is None or not symmetry_info.assemblies:
+            return
+        preferred = symmetry_info.preferred_assembly_id()
+        print("# assembly_id\tdetails\toligomeric_count\tpreferred")
+        for assembly_id in sorted(
+            symmetry_info.assemblies,
+            key=lambda value: (
+                int(value) if value.isdigit() else 10**9,
+                value,
+            ),
+        ):
+            assembly = symmetry_info.assemblies[assembly_id]
+            print(
+                f"{assembly.id}\t{assembly.details}\t"
+                f"{assembly.oligomeric_count}\t"
+                f"{int(assembly.id == preferred)}"
+            )
+        return
+
     structure = read_structure_index(file, None)
 
     # Auto-detect tool if not specified
@@ -283,7 +368,22 @@ def main():
         args.detect_strand_breaks,
         args.altloc,
         args.model,
+        symmetry_info,
+        args.assembly,
+        args.full_assembly,
     )
+
+    if symmetry_info is not None and args.assembly is not None:
+        assembly = symmetry_info.assemblies.get(args.assembly)
+        if assembly is not None:
+            structure2d.assembly = {
+                "id": assembly.id,
+                "details": assembly.details,
+                "oligomeric_count": assembly.oligomeric_count,
+                "preferred": (
+                    assembly.id == symmetry_info.preferred_assembly_id()
+                ),
+            }
 
     handle_output_arguments(args, structure2d, mapping, args.input)
 

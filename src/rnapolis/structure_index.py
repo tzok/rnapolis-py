@@ -34,6 +34,7 @@ class StructureIndex:
     sequence_by_entity: Dict[str, str] = field(default_factory=dict)
     entity_poly_seq: Dict[str, List[Tuple[int, str]]] = field(default_factory=dict)
     is_nucleic_acid_by_entity: Dict[str, bool] = field(default_factory=dict)
+    copy_chains: Dict[str, Dict[str, str]] = field(default_factory=dict)
 
     def __post_init__(self):
         """Populate the label/auth residue lookup table."""

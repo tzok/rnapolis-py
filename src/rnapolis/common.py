@@ -8,7 +8,16 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import cache, cached_property, total_ordering
-from typing import TYPE_CHECKING, Dict, FrozenSet, Iterator, List, Optional, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    FrozenSet,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+)
 
 import graphviz
 import pulp
@@ -1757,3 +1766,8 @@ class Structure2D:
     #: ``unobserved``, ``non_nucleotide`` or ``unknown``.  Entries that are
     #: not ``modelled`` are rendered as ``-`` in dot-bracket notation.
     bpseq_status: Dict[int, str] = field(default_factory=dict)
+    #: BPSEQ index -> symmetry-copy metadata for synthetic strands, for
+    #: example ``{"copy_of": "A", "symmetry_id": "2"}``.
+    bpseq_copy_of: Dict[int, Dict[str, str]] = field(default_factory=dict)
+    #: Biological-assembly metadata selected for this structure, if any.
+    assembly: Dict[str, Any] = field(default_factory=dict)
