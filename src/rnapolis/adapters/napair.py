@@ -2,6 +2,7 @@ import csv
 import gzip
 import json
 import logging
+import math
 import re
 from dataclasses import replace
 from enum import Enum
@@ -148,6 +149,20 @@ def _row_model(row: Mapping[str, Any]) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _row_napasco(row: Mapping[str, Any]) -> float | None:
+    """Return the NAPASCO score of a row, or None when it is unavailable."""
+    value = _clean(row.get("napasco"))
+    if value is None:
+        return None
+    try:
+        score = float(value)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(score):
+        return None
+    return score
 
 
 def _first_altloc_label(rows: List[Mapping[str, Any]]) -> Any:
@@ -518,7 +533,13 @@ def parse_napair_output(
             if copy_spec is not None:
                 copies[(copy_spec[0], copy_spec[1])] = copy_spec[2]
             assert interaction_subtype is not None
-            interaction = BasePair(r1, r2, interaction_subtype, None)
+            interaction = BasePair(
+                r1,
+                r2,
+                interaction_subtype,
+                None,
+                napasco=_row_napasco(row),
+            )
             bp_interactions.append(interaction)
             kept_rows += 1
 

@@ -504,12 +504,13 @@ class BasePair3D(BasePair):
     def reverse(self):
         """Return the same base-pair with swapped nucleotides and reversed LW class."""
         return BasePair3D(
-            self.nt2,
-            self.nt1,
-            self.lw.reverse,
-            self.saenger,
-            self.nt2_3d,
-            self.nt1_3d,
+            nt1=self.nt2,
+            nt2=self.nt1,
+            lw=self.lw.reverse,
+            saenger=self.saenger,
+            napasco=self.napasco,
+            nt1_3d=self.nt2_3d,
+            nt2_3d=self.nt1_3d,
         )
 
     @cached_property
@@ -1116,12 +1117,13 @@ class Mapping2D3D:
             nt2 = self.structure3d.find_residue(base_pair.nt2.label, base_pair.nt2.auth)
             if nt1 is not None and nt2 is not None:
                 bp = BasePair3D(
-                    base_pair.nt1,
-                    base_pair.nt2,
-                    base_pair.lw,
-                    base_pair.saenger,
-                    nt1,
-                    nt2,
+                    nt1=base_pair.nt1,
+                    nt2=base_pair.nt2,
+                    lw=base_pair.lw,
+                    saenger=base_pair.saenger,
+                    napasco=base_pair.napasco,
+                    nt1_3d=nt1,
+                    nt2_3d=nt2,
                 )
                 if bp not in used:
                     result.append(bp)
