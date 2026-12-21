@@ -475,6 +475,101 @@ class BasePair(Interaction):
 
     lw: LeontisWesthof
     saenger: Optional[Saenger]
+    napasco: Optional[float] = field(default=None, compare=False, kw_only=True)
+
+
+_LW_EDGE_PRIORITY = {
+    LeontisWesthof.cWW: 0,
+    LeontisWesthof.tWW: 1,
+    LeontisWesthof.cWH: 2,
+    LeontisWesthof.tWH: 3,
+    LeontisWesthof.cWS: 4,
+    LeontisWesthof.tWS: 5,
+    LeontisWesthof.cHW: 6,
+    LeontisWesthof.tHW: 7,
+    LeontisWesthof.cHH: 8,
+    LeontisWesthof.tHH: 9,
+    LeontisWesthof.cHS: 10,
+    LeontisWesthof.tHS: 11,
+    LeontisWesthof.cSW: 12,
+    LeontisWesthof.tSW: 13,
+    LeontisWesthof.cSH: 14,
+    LeontisWesthof.tSH: 15,
+    LeontisWesthof.cSS: 16,
+    LeontisWesthof.tSS: 17,
+}
+
+
+def _residue_edge_key(nt: Residue, edge: str) -> Tuple[Any, str]:
+    """Return a stable key for one edge of one residue.
+
+    Label coordinates are preferred because they are unique within a structure
+    and include synthetic copy chains (``A#2``).  Auth coordinates are the
+    fallback for residues that only have auth identifiers.
+    """
+    if nt.label is not None:
+        return ("label", nt.label.chain, nt.label.number, nt.label.name, edge)
+    if nt.auth is not None:
+        return (
+            "auth",
+            nt.auth.chain,
+            nt.auth.number,
+            nt.auth.icode,
+            nt.auth.name,
+            edge,
+        )
+    return (None, None, None, None, edge)
+
+
+def _fallback_base_pair_rank(pair: BasePair) -> Tuple[int, int]:
+    """Return a deterministic preference for pairs without a NAPASCO score."""
+    if pair.saenger is not None:
+        if pair.saenger in (Saenger.XIX, Saenger.XX):
+            saenger_rank = 0
+        elif pair.saenger == Saenger.XXVIII:
+            saenger_rank = 1
+        else:
+            saenger_rank = 2
+    else:
+        saenger_rank = 3
+    return saenger_rank, _LW_EDGE_PRIORITY.get(pair.lw, 99)
+
+
+def resolve_base_pair_conflicts(base_pairs: Sequence[BasePair]) -> List[BasePair]:
+    """Keep at most one base pair per residue-edge token.
+
+    A pair using Leontis–Westhof class ``XYZ`` occupies edge ``Y`` of its
+    first residue and edge ``Z`` of its second residue.  If two pairs share a
+    residue-edge token, only one may survive.  Pairs with a higher
+    :attr:`BasePair.napasco` score win; pairs without a score fall back to
+    Saenger/LW geometry priority, then input order.
+
+    The returned list preserves the original order of surviving pairs.
+    """
+
+    def sort_key(item: Tuple[int, BasePair]) -> Tuple[int, float, int, int, int]:
+        index, pair = item
+        score = pair.napasco
+        if score is not None and score != score:  # NaN
+            score = None
+        saenger_rank, lw_rank = _fallback_base_pair_rank(pair)
+        if score is not None:
+            return (0, -score, saenger_rank, lw_rank, index)
+        return (1, 0.0, saenger_rank, lw_rank, index)
+
+    used_edges: set[Tuple[Any, str]] = set()
+    kept: List[Tuple[int, BasePair]] = []
+    for index, pair in sorted(enumerate(base_pairs), key=sort_key):
+        first_edge = _residue_edge_key(pair.nt1, pair.lw.value[1])
+        second_edge = _residue_edge_key(pair.nt2, pair.lw.value[2])
+        if first_edge in used_edges or second_edge in used_edges:
+            continue
+        used_edges.add(first_edge)
+        used_edges.add(second_edge)
+        kept.append((index, pair))
+
+    kept.sort(key=lambda item: item[0])
+    return [pair for _, pair in kept]
 
 
 @dataclass(frozen=True, order=True)
@@ -1696,8 +1791,16 @@ class BaseInteractions:
                 or nt2 != base_pair.nt2
                 or saenger != base_pair.saenger
             ):
-                base_pair = BasePair(nt1=nt1, nt2=nt2, lw=base_pair.lw, saenger=saenger)
+                base_pair = BasePair(
+                    nt1=nt1,
+                    nt2=nt2,
+                    lw=base_pair.lw,
+                    saenger=saenger,
+                    napasco=base_pair.napasco,
+                )
             base_pairs_new.append(base_pair)
+
+        base_pairs_new = resolve_base_pair_conflicts(base_pairs_new)
 
         stackings_new = []
         for stacking in stackings:

@@ -61,7 +61,7 @@ def test_rnapdbee_adapters_api_compliance_base_pair(obj):
     obj.lw.reverse
     if obj.saenger is not None:
         obj.saenger.is_canonical
-    assert obj.__dict__.keys() == {"nt1", "nt2", "lw", "saenger"}
+    assert obj.__dict__.keys() == {"nt1", "nt2", "lw", "saenger", "napasco"}
 
 
 @given(st.from_type(Stacking))
