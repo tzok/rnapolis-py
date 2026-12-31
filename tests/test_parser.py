@@ -1,4 +1,5 @@
 import gzip
+import io
 
 from rnapolis.parser import read_3d_structure
 
@@ -87,3 +88,60 @@ def test_missing_residues_empty_when_header_absent():
         structure3d = read_3d_structure(f)
 
     assert structure3d.missing_residues == []
+
+
+def test_multimodel_mmcif_preserves_distinct_models():
+    # Two models within 0.2 Å (< 0.5 Å clash threshold) to verify both dedup and KDTree are per-model
+    cif = "\n".join(
+        [
+            "data_MULTIMODEL",
+            "loop_",
+            "_atom_site.group_PDB",
+            "_atom_site.id",
+            "_atom_site.type_symbol",
+            "_atom_site.label_atom_id",
+            "_atom_site.label_alt_id",
+            "_atom_site.label_comp_id",
+            "_atom_site.label_asym_id",
+            "_atom_site.label_entity_id",
+            "_atom_site.label_seq_id",
+            "_atom_site.pdbx_PDB_ins_code",
+            "_atom_site.Cartn_x",
+            "_atom_site.Cartn_y",
+            "_atom_site.Cartn_z",
+            "_atom_site.occupancy",
+            "_atom_site.B_iso_or_equiv",
+            "_atom_site.auth_seq_id",
+            "_atom_site.auth_comp_id",
+            "_atom_site.auth_asym_id",
+            "_atom_site.auth_atom_id",
+            "_atom_site.pdbx_PDB_model_num",
+            "ATOM 1 P P . G A 1 1 ? 1.000 2.000 3.000 1.00 0.00 1 G A P 1",
+            "ATOM 2 P P . G A 1 1 ? 1.200 2.000 3.000 1.00 0.00 1 G A P 2",
+        ]
+    )
+    s1 = read_3d_structure(io.StringIO(cif), model=1)
+    s2 = read_3d_structure(io.StringIO(cif), model=2)
+    assert s1.residues[0].model == 1
+    assert s2.residues[0].model == 2
+    assert s1.residues[0].atoms[0].x == 1.0
+    assert s2.residues[0].atoms[0].x == 1.2
+
+
+def test_multimodel_pdb_preserves_distinct_models():
+    pdb = "\n".join(
+        [
+            "MODEL        1",
+            "ATOM      1  P     G A   1       1.000   2.000   3.000  1.00  0.00           P",
+            "ENDMDL",
+            "MODEL        2",
+            "ATOM      1  P     G A   1       1.200   2.000   3.000  1.00  0.00           P",
+            "ENDMDL",
+        ]
+    )
+    s1 = read_3d_structure(io.StringIO(pdb), model=1)
+    s2 = read_3d_structure(io.StringIO(pdb), model=2)
+    assert s1.residues[0].model == 1
+    assert s2.residues[0].model == 2
+    assert s1.residues[0].atoms[0].x == 1.0
+    assert s2.residues[0].atoms[0].x == 1.2
