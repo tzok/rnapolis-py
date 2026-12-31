@@ -750,20 +750,9 @@ def try_parse_int(s: Optional[str]) -> Optional[int]:
         return None
 
 
-def filter_clashing_atoms(atoms: List[Atom], clash_distance: float = 0.5) -> List[Atom]:
-    """Remove duplicate and clashing atoms, keeping the higher-occupancy ones.
-
-    The function first deduplicates atoms by (label, auth, atom name) using
-    occupancy, and then uses a KDTree to detect close contacts below the given
-    distance and resolves them according to occupancy.
-
-    Args:
-        atoms (List[Atom]): Input list of atoms.
-        clash_distance (float): Distance threshold (in Å) for detecting clashes.
-
-    Returns:
-        Filtered list of atoms.
-    """
+def _filter_clashing_atoms_single_model(
+    atoms: List[Atom], clash_distance: float = 0.5
+) -> List[Atom]:
     # First, remove duplicate atoms
     unique_atoms = {}
 
@@ -798,3 +787,30 @@ def filter_clashing_atoms(atoms: List[Atom], clash_distance: float = 0.5) -> Lis
             atoms_to_keep.discard(i)
 
     return [unique_atoms_list[i] for i in atoms_to_keep]
+
+
+def filter_clashing_atoms(atoms: List[Atom], clash_distance: float = 0.5) -> List[Atom]:
+    """Remove duplicate and clashing atoms per model, keeping the higher-occupancy ones.
+
+    The function groups atoms by model, deduplicates atoms within each model by
+    (label, auth, atom name) using occupancy, and then uses a KDTree to detect
+    close contacts below the given distance and resolves them according to
+    occupancy.
+
+    Args:
+        atoms (List[Atom]): Input list of atoms.
+        clash_distance (float): Distance threshold (in Å) for detecting clashes.
+
+    Returns:
+        Filtered list of atoms.
+    """
+    atoms_by_model: Dict[int, List[Atom]] = {}
+    for atom in atoms:
+        atoms_by_model.setdefault(atom.model, []).append(atom)
+
+    filtered: List[Atom] = []
+    for model_atoms in atoms_by_model.values():
+        filtered.extend(
+            _filter_clashing_atoms_single_model(model_atoms, clash_distance)
+        )
+    return filtered
